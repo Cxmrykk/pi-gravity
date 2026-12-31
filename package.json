@@ -1,16 +1,13 @@
 {
-  "name": "pi-gravity",
-  "version": "0.3.3",
-  "description": "Use Google Antigravity (agy) models in Pi over the Agent Client Protocol (ACP), with dual-context sync, live tool UI, and Pi extension tool bridging.",
+  "name": "pi-gravity-bwrap",
+  "version": "0.4.0",
+  "private": true,
+  "description": "Fork of pi-gravity that runs several Google Antigravity (agy) accounts in bubblewrap sandboxes and rotates them when quota runs out.",
   "author": "alvivar",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/alvivar/pi-gravity.git"
-  },
-  "homepage": "https://github.com/alvivar/pi-gravity#readme",
-  "bugs": {
-    "url": "https://github.com/alvivar/pi-gravity/issues"
   },
   "keywords": [
     "pi-package",
@@ -19,22 +16,28 @@
     "antigravity",
     "agy",
     "acp",
+    "bubblewrap",
     "gemini",
     "provider"
   ],
   "type": "module",
   "files": [
     "index.ts",
+    "accounts.ts",
     "acp-client.ts",
     "context-sync.ts",
     "mcp-bridge.ts",
     "tool-ui.ts",
+    "bin",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
   "engines": {
     "node": ">=22.19.0"
+  },
+  "scripts": {
+    "test": "node --test test/accounts.test.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

@@ -1,8 +1,8 @@
-# pi-gravity
+# pi-gravity-bwrap
 
-Use any model in your Google Antigravity (`agy`) account inside [Pi](https://github.com/earendil-works/pi) as a native model provider over `agy acp`.
+A fork of [pi-gravity](https://github.com/alvivar/pi-gravity) 0.3.3, which adds the models of Google Antigravity (`agy`) to [Pi](https://github.com/earendil-works/pi). This fork uses several `agy` accounts at once. Each one runs in its own [bubblewrap](https://github.com/containers/bubblewrap) sandbox, and the conversation moves to the next account when the current one runs out of quota.
 
-Models are discovered dynamically from your account. Pick any `agy/*` model from `/model`, toggle thinking depth with `Shift+Tab`, watch real context usage in Pi's footer, and switch freely between `agy/*` and other Pi models in the same conversation.
+> **Warning:** Google restricts third-party harnesses with consumer logins. It may also treat rotating accounts as a way around its quotas, and suspend them.
 
 ---
 
@@ -10,28 +10,66 @@ Models are discovered dynamically from your account. Pick any `agy/*` model from
 
 ### Prerequisites
 
+- **Linux** with `bwrap`
 - **Node.js** `>= 22.19.0`
 - **Pi** (`@earendil-works/pi-coding-agent` `>= 1.8.0`)
-- **Google Antigravity CLI (`agy`)**, installed and authenticated (`agy --login` or `agy`)
+- **Google Antigravity CLI (`agy`)**, installed on the host
 
 ### Install
 
 ```bash
-pi install npm:pi-gravity
+pi install /path/to/pi-antigravity-bwrap
 ```
 
-Run `/reload` inside Pi (or open a new session), then check your available models:
+Remove the original `pi-gravity` first, because both register the `agy` provider. Then start Pi in a project directory and pick any `agy/*` model with `/model`.
+
+### Accounts
+
+Accounts are managed with `bin/agy-accounts.sh`. Existing ones are used as they are. To add another, run this from a project directory:
 
 ```bash
-pi --list-models agy
+bash /path/to/pi-antigravity-bwrap/bin/agy-accounts.sh add NAME
+bash /path/to/pi-antigravity-bwrap/bin/agy-accounts.sh run -a NAME   # sign in, then quit
 ```
 
-Pick any `agy/*` model with `/model`, or run `/agy-usage` anytime to see your remaining 5-hour and weekly quota without spending tokens or starting a conversation.
+Without any accounts, `agy` runs directly on the host, like in upstream `pi-gravity`.
+
+### Commands
+
+- `/agy-accounts`: list accounts, the one in use, and exhausted quotas
+- `/agy-accounts use <name>`: switch account in this Pi process
+- `/agy-usage`: show the remaining 5-hour and weekly quota of every account, without spending tokens
 
 ### Configuration
 
-- `AGY_BIN` _(optional)_: explicit path to the `agy` binary if it is not on `PATH` or in the default install location.
-- Telemetry is disabled automatically on all `agy acp` subprocesses (`--disable-telemetry`).
+- `PI_GRAVITY_ACCOUNT`: account to start with
+- `PI_GRAVITY_ACCOUNTS`: set to `off` to run `agy` on the host instead
+- `PI_GRAVITY_ACCOUNTS_SCRIPT`: path of another `agy-accounts.sh`
+- `AGY_ACCOUNTS_DIR`: where accounts are stored (default: `${XDG_DATA_HOME:-~/.local/share}/agy-accounts`)
+- `AGY_BIN`: path of the `agy` binary, if it is not on `PATH` or in the default install location
+
+Telemetry is disabled on all `agy acp` subprocesses (`--disable-telemetry`).
+
+---
+
+## Rotation
+
+- Pi starts with `PI_GRAVITY_ACCOUNT`, the account of the resumed conversation, or the script's default account, in that order.
+- An account counts as exhausted after a quota error, or when `agy usage` reports nothing left. It is skipped until its quota resets.
+- Gemini and Claude/GPT quotas are tracked separately.
+- If quota runs out in the middle of a reply, the next account continues it. It receives the conversation, the reply so far, and a list of the actions that `agy` already finished.
+- The model list combines all accounts. Accounts that do not offer the selected model are skipped.
+- Terms of Service refusals and suspensions never cause a rotation.
+
+## Sandbox
+
+`agy` runs its own file and shell tools, so they are confined to the sandbox:
+
+- The project directory is writable and the system is read-only. Pi has to be started in a project directory, because the sandbox refuses to share your whole home directory.
+- Anything else has to be listed in the account's `shares` file (`agy-accounts.sh shares NAME`). For example, `ro ~/.cargo` or `ro ~/.nvm` makes a toolchain available.
+- `agy` reads Pi skills itself. To make them available, share the directory that contains them, usually with `ro ~/.pi/agent/skills`. Do not share `~/.pi/agent` as a whole, because it contains credentials.
+
+Restart Pi after changing `shares`. Pi's own tools and extensions run outside the sandbox.
 
 ---
 
@@ -46,8 +84,9 @@ Pi is the source of truth for the conversation, so you can switch models freely 
 - **Consecutive `agy` turns:** `agy` remembers the conversation, so Pi sends only your new message and attached images, not the history. If Pi's `codemode` or MCP server tool listings change, Pi sends those updates too.
 - **`agy` → another model:** the other model gets the full Pi transcript plus a compact summary of the internal actions `agy` ran (files touched, commands, exit codes), so it can pick up right where `agy` left off without cluttering the chat.
 - **Another model → `agy`:** only the new turns since the last `agy` message are forwarded as a delta.
-- **`/resume`, `/tree`, `/fork`, `/compact`:** resuming reconnects to the matching `agy` session when possible. If the branch diverges, rolls back, forks, compacts, recovers from an interrupted turn, or changes working directory, `pi-gravity` automatically starts a fresh `agy` session seeded with your active Pi branch or compaction summary.
-- **Pi skills:** if your version of `agy` supports adding skills to its prompt, Pi automatically shares a list of active skills with descriptions and `SKILL.md` paths at the start of each new `agy` session. If the shared list changes or is cleared, `pi-gravity` starts a fresh `agy` session with your current branch history. On older `agy` versions without this support, Pi skills can still be placed in `~/.gemini/config/skills/` or referenced directly.
+- **Another account:** an `agy` session belongs to one account, so the new account starts a fresh session with the active Pi branch and the summary of internal actions.
+- **`/resume`, `/tree`, `/fork`, `/compact`:** resuming reconnects to the matching `agy` session when possible. If the branch diverges, rolls back, forks, compacts, recovers from an interrupted turn, or changes working directory, a fresh `agy` session is seeded with your active Pi branch or compaction summary.
+- **Pi skills:** if your version of `agy` supports adding skills to its prompt, Pi shares a list of active skills with descriptions and `SKILL.md` paths at the start of each new `agy` session. If the list changes or is cleared, a fresh `agy` session is started.
 
 ### 2. Which Tools Run Where
 
@@ -56,7 +95,7 @@ Pi is the source of truth for the conversation, so you can switch models freely 
 
 ### 3. Context Meter, Costs & Compaction
 
-- **Live window vs. total usage:** Pi's context meter reflects `agy`'s live window occupancy (not the inflated sum of internal tool rounds), while footer and `/session` totals still account for all internal rounds.
+- **Live window vs. total usage:** Pi's context meter reflects `agy`'s live window occupancy (not the inflated sum of internal tool rounds), while footer and `/session` totals still account for all internal rounds. `agy` does not report the usage of a reply that was cut off by a quota error, so it is missing from the totals.
 - **Estimated costs & limits:** reference API-equivalent costs and model limits are inherited from Pi's model catalog so footer, `/session`, and compaction notices stay meaningful.
 - **Isolated compaction & branch summaries:** `/compact` and `/tree` summaries run in isolated one-off calls without disrupting your active `agy` session, and files read, written, or edited by `agy` are carried into Pi's compaction summary.
 
@@ -64,12 +103,21 @@ Pi is the source of truth for the conversation, so you can switch models freely 
 
 ## Current Trade-offs
 
-- **Internal `agy` tools bypass Pi's `tool_call` hooks:** `agy` uses its native file reader to load `SKILL.md` files as needed. Pi extensions cannot intercept those reads, file edits, or shell commands run inside `agy`. Bridged Pi extension tools _do_ run through Pi's full tool lifecycle.
-- **`agy` keeps its own system prompt and built-in skills:** Pi does not send its general system prompt. Besides the skill list, the only parts it shares are the active `codemode` and MCP server tool listings. Pi sends those when a session opens or reconnects and whenever the listings change.
-- **One active `agy` turn per Pi process:** concurrent `agy` streams in the same Pi process are not supported.
-- **24-hour model catalog cache:** `agy` does not report context windows or pricing, so `pi-gravity` pairs discovered models with Pi's model catalog (falling back to defaults for unknown models) and caches the list for 24 hours in `~/.pi/agent/models-store.json`. Remove the `"agy"` entry from that file to force an immediate refresh.
+- **Internal `agy` tools bypass Pi's `tool_call` hooks:** Pi extensions cannot intercept file reads, file edits, or shell commands run inside `agy`. Bridged Pi extension tools _do_ run through Pi's full tool lifecycle.
+- **`agy` keeps its own system prompt and built-in skills:** Pi does not send its general system prompt. Besides the skill list, the only parts it shares are the active `codemode` and MCP server tool listings.
+- **One active `agy` turn per Pi process:** the processes of several accounts stay alive side by side, but concurrent `agy` streams in the same Pi process are not supported.
+- **24-hour model catalog cache:** `agy` does not report context windows or pricing, so discovered models are paired with Pi's model catalog (falling back to defaults for unknown models) and cached for 24 hours in `~/.pi/agent/models-store.json`. Remove the `"agy"` entry from that file to force an immediate refresh, for example after adding an account.
 
 ---
+
+## Development
+
+```bash
+npm install
+npm test
+```
+
+The tests use mock accounts and never touch your real ones.
 
 ## License
 

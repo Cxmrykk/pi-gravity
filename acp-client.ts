@@ -11,6 +11,8 @@ type Pending = { resolve: (v: any) => void; reject: (e: Error) => void; method: 
 export type NotificationHandler = (method: string, params: any) => void;
 export type RequestHandler = (method: string, params: any) => Promise<any>;
 
+const SIGKILL_DELAY_MS = 2_000;
+
 export const PACKAGE_VERSION: string = (() => {
 	const parsed = JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8"));
 	if (typeof parsed?.version !== "string" || !parsed.version.trim()) {
@@ -46,6 +48,10 @@ export async function waitForSetup<T>(signal: AbortSignal | undefined, run: () =
 }
 
 export class AcpClient {
+	private readonly bin: string;
+	private readonly args: string[];
+	private readonly cwd: string;
+	private readonly env: NodeJS.ProcessEnv;
 	private proc: ChildProcess | undefined;
 	private buffer = "";
 	private nextId = 1;
@@ -60,11 +66,12 @@ export class AcpClient {
 	};
 	onExit: (info: { code: number | null; signal: NodeJS.Signals | null; stderr: string }) => void = () => {};
 
-	constructor(
-		private readonly bin: string,
-		private readonly args: string[],
-		private readonly cwd: string,
-	) {}
+	constructor(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = process.env) {
+		this.bin = bin;
+		this.args = args;
+		this.cwd = cwd;
+		this.env = env;
+	}
 
 	get isAlive(): boolean {
 		return !!this.proc && !this.closed;
@@ -73,6 +80,7 @@ export class AcpClient {
 	async start(signal?: AbortSignal): Promise<void> {
 		const proc = spawn(this.bin, this.args, {
 			cwd: this.cwd,
+			env: this.env,
 			stdio: ["pipe", "pipe", "pipe"],
 			windowsHide: true,
 			shell: false,
@@ -124,11 +132,15 @@ export class AcpClient {
 	}
 
 	kill(reason = new Error("agy acp client closed")): void {
-		if (!this.proc || this.closed) return;
+		const proc = this.proc;
+		if (!proc || this.closed) return;
 		this.closed = true;
 		this.failAll(reason);
-		this.proc.stdin?.end();
-		this.proc.kill();
+		proc.stdin?.end();
+		proc.kill();
+		const timer = setTimeout(() => proc.kill("SIGKILL"), SIGKILL_DELAY_MS);
+		timer.unref();
+		proc.once("close", () => clearTimeout(timer));
 	}
 
 	private failAll(err: Error): void {

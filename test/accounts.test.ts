@@ -1,0 +1,163 @@
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { test } from "node:test";
+import { AccountPool, exhaustedQuotas, parseResetDelay } from "../accounts.ts";
+import extension from "../index.ts";
+
+const RESET = "2099-01-01T00:00:00Z";
+
+// Stands in for `agy acp`: alpha runs out of quota halfway through its reply, beta echoes its prompt
+const MOCK_AGY = `
+const name = process.argv[2];
+let buf = "";
+let sessions = 0;
+const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\\n");
+process.stdin.on("data", (d) => {
+	buf += d.toString("utf8");
+	const lines = buf.split("\\n");
+	buf = lines.pop() || "";
+	for (const line of lines) {
+		if (!line.trim()) continue;
+		const m = JSON.parse(line);
+		const update = (u) => send({ method: "session/update", params: { sessionId: m.params.sessionId, update: u } });
+		const say = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+		if (m.method === "session/new") {
+			const options = [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }];
+			if (name === "beta") options.push({ value: "only-in-beta", name: "Only in beta" });
+			send({ id: m.id, result: { sessionId: "s" + ++sessions, configOptions: [{ id: "model", options }] } });
+		} else if (m.method === "session/prompt" && name === "alpha") {
+			say("PARTIAL_REPLY");
+			update({
+				sessionUpdate: "tool_call", toolCallId: "t1", name: "edit_file", kind: "edit",
+				status: "completed", rawInput: { Path: "edited.txt" },
+			});
+			send({ id: m.id, error: { code: -32000, message: "RESOURCE_EXHAUSTED" } });
+		} else if (m.method === "session/prompt") {
+			say("beta:" + m.params.sessionId + ":" + m.params.prompt.map((p) => p.text).join("|"));
+			send({ id: m.id, result: { stopReason: "end_turn" } });
+		} else if (m.id !== undefined) {
+			send({ id: m.id, result: {} });
+		}
+	}
+});
+`;
+
+function textOf(message: any): string[] {
+	return message.content.filter((b: any) => b.type === "text").map((b: any) => b.text);
+}
+
+test("parses quota information", () => {
+	assert.equal(parseResetDelay("Your quota will reset after 1h2m3s."), 3_723_000);
+	assert.equal(parseResetDelay("quota exceeded"), undefined);
+	const groups = [
+		{ name: "Gemini Models", buckets: [{ window: "weekly", reset_time: RESET }] },
+		{ name: "Claude and GPT models", buckets: [{ window: "5h", remaining_fraction: 0.4 }] },
+	];
+	assert.deepEqual(exhaustedQuotas({ command: { data: { groups } } }), [
+		{ pool: "gemini", until: Date.parse(RESET) },
+	]);
+});
+
+test("continues a turn in the next account when quota runs out", async () => {
+	const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-gravity-test-")));
+	const saved = { ...process.env };
+	const handlers = new Map<string, (event: unknown, ctx: any) => Promise<void>>();
+	const entries: any[] = [];
+	let provider: any;
+	try {
+		const data = path.join(dir, "data");
+		const project = path.join(dir, "project");
+		fs.mkdirSync(project);
+		for (const name of ["alpha", "beta"]) {
+			fs.mkdirSync(path.join(data, "accounts", name, "home"), { recursive: true });
+		}
+		fs.writeFileSync(path.join(data, "default"), "alpha\n");
+		const mock = path.join(dir, "mock-agy.mjs");
+		fs.writeFileSync(mock, MOCK_AGY);
+		// Called like the real script: run -a NAME ARG...
+		const script = path.join(dir, "agy-accounts.sh");
+		fs.writeFileSync(
+			script,
+			`name=$3
+case "$4" in
+	(usage)
+		if [ "$name" = alpha ]; then left=0; else left=1; fi
+		echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":'$left',"reset_time":"${RESET}"}]}]}}}'
+		;;
+	(acp) exec '${process.execPath}' '${mock}' "$name" ;;
+esac
+`,
+		);
+		process.env.AGY_ACCOUNTS_DIR = data;
+		process.env.PI_GRAVITY_ACCOUNTS_SCRIPT = script;
+		delete process.env.PI_GRAVITY_ACCOUNTS;
+		delete process.env.PI_GRAVITY_ACCOUNT;
+
+		const pool = new AccountPool();
+		assert.equal(pool.current()?.name, "alpha", "starts with the script's default account");
+		assert.equal(
+			await pool.noteFailure({ name: "alpha" }, "gemini-4-neon", "Suspended: Terms of Service violation"),
+			false,
+			"a policy refusal does not lead to another account",
+		);
+
+		extension({
+			on: (event: string, handler: any) => handlers.set(event, handler),
+			registerCommand: () => {},
+			registerEntryRenderer: () => {},
+			registerProvider: (_name: string, config: any) => {
+				provider = config;
+			},
+			appendEntry: (customType: string, value: unknown) =>
+				entries.push({ id: String(entries.length), type: "custom", customType, data: value }),
+			appendUsage: () => {},
+		} as any);
+		const ctx = {
+			cwd: project,
+			hasUI: false,
+			sessionManager: { getBranch: () => entries, getEntries: () => entries, getSessionId: () => "pi-session" },
+		};
+		await handlers.get("session_start")!({}, ctx);
+
+		const models = await provider.refreshModels({
+			allowNetwork: true,
+			signal: new AbortController().signal,
+			publish: async () => {},
+		});
+		assert.deepEqual(
+			models.map((m: any) => m.id),
+			["gemini-4-neon", "only-in-beta"],
+			"offers the models of all accounts",
+		);
+
+		const request = { role: "user", content: "FIRST_REQUEST", timestamp: 1 };
+		const stream = provider.streamSimple(models[0], { messages: [request] });
+		let starts = 0;
+		for await (const event of stream) if (event.type === "start") starts++;
+		const first = await stream.result();
+		assert.equal(first.stopReason, "stop", first.errorMessage);
+		assert.equal(starts, 1);
+		const [partial, rest] = textOf(first);
+		assert.equal(partial, "PARTIAL_REPLY", "keeps what the first account wrote");
+		assert.match(rest!, /^beta:s1:/);
+		for (const expected of ["FIRST_REQUEST", "PARTIAL_REPLY", "edited.txt"]) {
+			assert.ok(rest!.includes(expected), `beta is told about ${expected}`);
+		}
+		const sync = entries.filter((e) => e.customType === "pi-gravity-sync").at(-1);
+		assert.equal(sync.data.account, "beta");
+
+		const second = await provider
+			.streamSimple(models[0], {
+				messages: [request, first, { role: "user", content: "SECOND_REQUEST", timestamp: 2 }],
+			})
+			.result();
+		assert.deepEqual(textOf(second), ["beta:s1:SECOND_REQUEST"], "stays in the same session");
+	} finally {
+		await handlers.get("session_shutdown")?.({}, {});
+		for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+		Object.assign(process.env, saved);
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});

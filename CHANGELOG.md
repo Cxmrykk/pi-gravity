@@ -1,4 +1,15 @@
-# Changelog
+## 0.4.0 — 2026-12-31
+
+First version of the `pi-gravity-bwrap` fork, based on `pi-gravity` 0.3.3.
+
+- Use the accounts created with `agy-accounts.sh`. Each one has its own `agy acp` process in its own bubblewrap sandbox, and several can be alive at the same time. Without accounts, `agy` still runs directly on the host.
+- Rotate to the next account when the current one runs out of quota. If that happens in the middle of a reply, the next account continues it, knowing the reply so far and the actions that are already done. Gemini and Claude/GPT quotas are tracked separately, based on `agy usage --json`. Terms of Service refusals and suspensions never cause a rotation.
+- New `/agy-accounts` command to list accounts and switch between them. `/agy-usage` reports the quota of every account.
+- Model discovery combines the models of all accounts, and turns only use accounts that offer the selected model.
+- The sync watermark records the account that owns the `agy` session. Existing conversations start a fresh `agy` session once when they first use an account.
+- Fresh `agy` sessions receive the summary of internal `agy` actions along with the branch history. Previously only other models did.
+- `agy` processes that ignore the request to exit are killed after two seconds.
+- Resetting a connection also stops an `agy` process that is still starting.
 
 ## 0.3.3 — 2026-12-24
 

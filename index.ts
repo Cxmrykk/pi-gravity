@@ -1,12 +1,14 @@
 /**
  * pi-gravity — bridges Google Antigravity CLI (`agy acp`) into Pi as a model provider.
+ * This fork runs one `agy` per account, each in its own bubblewrap sandbox, and moves to
+ * the next account when the current one runs out of quota (see accounts.ts).
  * `--dangerously-skip-permissions` disables permission prompts for agy's internal tools.
  * These bypass Pi's `tool_call` hooks. Pi extension tools run in Pi's native tool loop via a local MCP bridge.
  * When supported, agy receives Pi's active skill catalog and reads SKILL.md files with its native file reader.
- * Env: AGY_BIN (optional path to the `agy` binary).
+ * Env: AGY_BIN (optional path to the `agy` binary), and those listed in README.md.
  */
-import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import {
   type Api,
   type AssistantMessage,
@@ -30,7 +32,15 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { AcpClient, resolveAgyBinary, waitForSetup } from "./acp-client.ts";
+import {
+  AccountPool,
+  accountsScript,
+  type AgyAccount,
+  agyCommand,
+  fetchAgyUsage,
+  scratchDir,
+} from "./accounts.ts";
+import { AcpClient, waitForSetup } from "./acp-client.ts";
 import {
   type AgyActionsEntryData,
   type AgySyncState,
@@ -44,6 +54,7 @@ import {
   getAgyFileOpKind,
   injectAgyActionsForHandoff,
   isAgyToolFinished,
+  type PromptPlan,
   resolveBranchSyncState,
 } from "./context-sync.ts";
 import {
@@ -75,8 +86,8 @@ const CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
 const SYNC_ENTRY_TYPE = "pi-gravity-sync";
 const ACTIONS_ENTRY_TYPE = "pi-gravity-actions";
 const USAGE_KIND = "agy_rounds";
-const USAGE_TIMEOUT_MS = 15_000;
 const WIDGET_KEY = "pi-gravity-live";
+const STATUS_KEY = "pi-gravity-account";
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 // Prefix of Pi's SUMMARIZATION_SYSTEM_PROMPT used by /compact and /tree branch summarization.
 const PI_SUMMARY_PROMPT_PREFIX = "You are a context summarization assistant.";
@@ -107,6 +118,20 @@ interface SessionConfig {
   deliveredToolListings?: string;
 }
 
+// The `agy acp` process of one account, or of the host if there are no accounts.
+interface Connection {
+  account?: AgyAccount;
+  client?: AcpClient;
+  starting?: Promise<AcpClient>;
+  cwd?: string;
+  sessionConfigs: Map<string, SessionConfig>;
+  // Suppresses historical session/update notifications replayed during session/resume or session/load.
+  replaying: boolean;
+}
+
+// An agy session only exists in the account that created it.
+type AccountSyncState = AgySyncState & { account?: string };
+
 interface PendingMcpCall {
   callId: string;
   name: string;
@@ -116,6 +141,7 @@ interface PendingMcpCall {
 }
 
 interface ActiveTurn {
+  connection: Connection;
   sessionId: string;
   cwd: string;
   startedAt: number;
@@ -595,40 +621,6 @@ export function formatAgyUsage(payload: any, nowMs = Date.now()): string {
   return lines.join("\n");
 }
 
-function runAgyUsage(cwd: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(
-      resolveAgyBinary(),
-      ["usage", "--json"],
-      {
-        cwd,
-        timeout: USAGE_TIMEOUT_MS,
-        windowsHide: true,
-        maxBuffer: 1024 * 1024,
-      },
-      (err, stdout, stderr) => {
-        if (err) {
-          const detail = (stderr || stdout || "").trim();
-          reject(new Error(detail || err.message));
-          return;
-        }
-        const text = stdout.trim();
-        const start = text.indexOf("{");
-        const end = text.lastIndexOf("}");
-        if (start < 0 || end < start) {
-          reject(new Error(text || "Empty output from agy usage"));
-          return;
-        }
-        try {
-          resolve(formatAgyUsage(JSON.parse(text.slice(start, end + 1))));
-        } catch (parseErr) {
-          reject(parseErr);
-        }
-      },
-    );
-  });
-}
-
 function createEmptyAssistantMessage(model: Model<Api>): AssistantMessage {
   return {
     role: "assistant",
@@ -692,22 +684,84 @@ function findContinuationResults(
   return { results, steeredContent: steeredMessages.flat() };
 }
 
+/** Tell the next account what the interrupted one already said and did in this turn. */
+function describeInterruptedTurn(turn: ActiveTurn): string | undefined {
+  const { output } = turn;
+  const actions: AgyActionsEntryData = {
+    assistantTimestamp: output.timestamp,
+    tools: turn.tools.filter(isAgyToolFinished),
+  };
+  const [partial] = injectAgyActionsForHandoff(
+    [output],
+    new Map([[output.timestamp, actions]]),
+    PROVIDER_NAME,
+  ) ?? [output];
+  const progress = partial!.content
+    .map((block) => (block.type === "text" ? block.text.trim() : ""))
+    .filter(Boolean)
+    .join("\n\n");
+  if (!progress) return undefined;
+  return [
+    "<pi_interrupted_reply>",
+    "A previous agy session started on the request above but was cut off. The user has already seen this part of its reply, and the listed actions are done:",
+    progress,
+    "</pi_interrupted_reply>",
+    "Continue from there without repeating it.",
+  ].join("\n\n");
+}
+
 export default function (pi: ExtensionAPI) {
-  let client: AcpClient | undefined;
-  let clientCwd: string | undefined;
-  let starting: Promise<AcpClient> | undefined;
+  const pool = new AccountPool();
+  const connections = new Map<string, Connection>();
   const activeRefreshClients = new Set<AcpClient>();
+  const background = new AbortController();
   let shuttingDown = false;
-  const sessionConfigs = new Map<string, SessionConfig>();
-  let syncState: AgySyncState | undefined;
+  let syncState: AccountSyncState | undefined;
   let activeCtx: ExtensionContext | undefined;
   let activeTurn: ActiveTurn | undefined;
-  // Suppresses historical session/update notifications replayed during session/resume or session/load.
-  let replaying = false;
+  let shownAccount: string | undefined;
 
   const mcpBridge = new McpBridge((name, args) =>
     handleBridgedToolCall(name, args),
   );
+
+  // The sandbox only contains the real path of the project, not symlinks to it.
+  const workingDir = (): string => {
+    const cwd = activeCtx?.cwd ?? process.cwd();
+    if (!pool.current()) return cwd;
+    try {
+      return realpathSync(cwd);
+    } catch {
+      return cwd;
+    }
+  };
+
+  const connectionFor = (account: AgyAccount | undefined): Connection => {
+    const key = account?.name ?? "";
+    let connection = connections.get(key);
+    if (!connection) {
+      connection = { account, sessionConfigs: new Map(), replaying: false };
+      connections.set(key, connection);
+    }
+    return connection;
+  };
+
+  const showAccount = (account: AgyAccount | undefined, reason = "") => {
+    const previous = shownAccount;
+    shownAccount = account?.name;
+    if (!account) return;
+    if (activeCtx?.hasUI)
+      activeCtx.ui.setStatus(STATUS_KEY, `agy: ${account.name}`);
+    if (!previous || previous === account.name) return;
+    const message = `Now using agy account "${account.name}"${reason}.`;
+    if (activeCtx?.hasUI) activeCtx.ui.notify(message, "info");
+    else process.stderr.write(`[pi-gravity] ${message}\n`);
+  };
+
+  const refreshUsageInBackground = (account: AgyAccount) => {
+    if (!activeCtx?.hasUI || !pool.usageIsStale(account.name)) return;
+    void pool.refreshUsage(account, background.signal).catch(() => {});
+  };
 
   const clearWidget = () => {
     if (activeTurn) {
@@ -733,36 +787,51 @@ export default function (pi: ExtensionAPI) {
     const turn = activeTurn;
     if (!turn) return;
     rejectPendingMcpCalls(turn, reason);
+    const { client } = turn.connection;
     if (client?.isAlive) {
       client.notify("session/cancel", { sessionId: turn.sessionId });
     }
   };
 
-  const resetClient = () => {
-    cancelActiveTurn("ACP client reset");
-    clearWidget();
-    client?.kill();
-    client = undefined;
-    starting = undefined;
-    sessionConfigs.clear();
+  const resetConnection = (connection: Connection) => {
+    if (activeTurn?.connection === connection) {
+      cancelActiveTurn("ACP client reset");
+      clearWidget();
+    }
+    connection.client?.kill();
+    connection.client = undefined;
+    connection.starting = undefined;
+    connection.sessionConfigs.clear();
+  };
+
+  const closeSession = (connection: Connection, sessionId: string) => {
+    connection.sessionConfigs.delete(sessionId);
+    if (!connection.client?.isAlive) return;
+    // Best effort: session/close may be unsupported or the session already gone.
+    void connection.client
+      .request("session/close", { sessionId })
+      .catch(() => {});
   };
 
   const shutdown = () => {
     shuttingDown = true;
+    background.abort();
     for (const c of activeRefreshClients) c.kill();
     activeRefreshClients.clear();
-    resetClient();
+    for (const connection of connections.values()) resetConnection(connection);
+    clearWidget();
     mcpBridge.close();
   };
 
   const reconstruct = (ctx: ExtensionContext) => {
     activeCtx = ctx;
+    // `account` is stored next to the upstream fields, so it survives the lookup.
     syncState = resolveBranchSyncState(
       ctx.sessionManager.getBranch(),
       ctx.sessionManager.getEntries(),
       SYNC_ENTRY_TYPE,
       ctx.sessionManager.getSessionId(),
-    );
+    ) as AccountSyncState | undefined;
   };
 
   pi.registerEntryRenderer<AgyActionsEntryData>(
@@ -775,13 +844,61 @@ export default function (pi: ExtensionAPI) {
     description: "Show Antigravity quota usage (5-hour and weekly limits)",
     handler: async (_args, ctx) => {
       if (ctx.hasUI) ctx.ui.notify("Checking Antigravity usage...", "info");
+      const accounts = pool.list();
+      const targets = accounts.length > 0 ? accounts : [undefined];
+      let failures = 0;
+      const reports = await Promise.all(
+        targets.map(async (account) => {
+          try {
+            const report = formatAgyUsage(
+              account
+                ? await pool.refreshUsage(account)
+                : await fetchAgyUsage(undefined, ctx.cwd),
+            );
+            return account
+              ? report.replace(/^Antigravity Usage/, `$& · ${account.name}`)
+              : report;
+          } catch (err) {
+            failures++;
+            const label = account ? ` of "${account.name}"` : "";
+            return `Failed to check Antigravity usage${label}: ${(err as Error).message}`;
+          }
+        }),
+      );
+      const message = reports.join("\n\n");
+      if (ctx.hasUI)
+        ctx.ui.notify(message, failures === targets.length ? "error" : "info");
+      else process.stderr.write(`${message}\n`);
+    },
+  });
+
+  pi.registerCommand("agy-accounts", {
+    description: "List agy accounts, or switch to another one (use <name>)",
+    handler: async (args, ctx) => {
+      activeCtx = ctx;
+      const [sub, name = ""] = (args ?? "").trim().split(/\s+/);
       let message: string;
       let level: "info" | "error" = "info";
-      try {
-        message = await runAgyUsage(ctx.cwd);
-      } catch (err) {
-        message = `Failed to check Antigravity usage: ${(err as Error).message}`;
-        level = "error";
+      if (sub === "use") {
+        const account = pool.list().find((a) => a.name === name);
+        if (account) {
+          pool.unblock(name);
+          pool.setCurrent(name);
+          message = `The next prompt will use agy account "${name}".`;
+        } else {
+          message = `No such agy account: ${name || "(none)"}\n${pool.describe()}`;
+          level = "error";
+        }
+      } else {
+        message = [
+          "agy accounts",
+          pool.describe(),
+          "",
+          "/agy-accounts use <name> switches account in this Pi process.",
+          "To add one, run this in a terminal from a project directory:",
+          `  bash ${accountsScript()} add <name>`,
+          `  bash ${accountsScript()} run -a <name>`,
+        ].join("\n");
       }
       if (ctx.hasUI) ctx.ui.notify(message, level);
       else process.stderr.write(`${message}\n`);
@@ -802,7 +919,14 @@ export default function (pi: ExtensionAPI) {
     return next ? { messages: next } : undefined;
   });
 
-  pi.on("session_start", async (_e, ctx) => reconstruct(ctx));
+  pi.on("session_start", async (_e, ctx) => {
+    reconstruct(ctx);
+    // Continue a resumed conversation in the account that holds its agy session.
+    if (syncState?.account && !process.env.PI_GRAVITY_ACCOUNT)
+      pool.setCurrent(syncState.account);
+    if (process.env.PI_OFFLINE === undefined)
+      for (const account of pool.list()) refreshUsageInBackground(account);
+  });
   pi.on("session_tree", async (_e, ctx) => reconstruct(ctx));
   pi.on("session_before_compact", async (event) => {
     collectCompactionAgyFileOps(
@@ -838,19 +962,31 @@ export default function (pi: ExtensionAPI) {
   });
 
   function updateSessionConfig(
+    connection: Connection,
     sessionId: string,
     configOptions?: any[],
     mcpKey = "",
   ): SessionConfig {
-    let cfg = sessionConfigs.get(sessionId);
+    let cfg = connection.sessionConfigs.get(sessionId);
     if (!cfg) {
       cfg = { thoughtOptions: [], mcpKey };
-      sessionConfigs.set(sessionId, cfg);
+      connection.sessionConfigs.set(sessionId, cfg);
     }
     if (Array.isArray(configOptions)) {
       for (const opt of configOptions) {
-        if (opt.id === "model" && typeof opt.currentValue === "string") {
-          cfg.model = opt.currentValue;
+        if (opt.id === "model") {
+          if (typeof opt.currentValue === "string")
+            cfg.model = opt.currentValue;
+          if (
+            connection.account &&
+            Array.isArray(opt.options) &&
+            opt.options.length > 0
+          ) {
+            pool.setModels(
+              connection.account.name,
+              opt.options.map((o: any) => String(o.value).trim()),
+            );
+          }
         } else if (opt.id === "thought_level") {
           if (typeof opt.currentValue === "string")
             cfg.thought = opt.currentValue;
@@ -1102,7 +1238,11 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
-  function handleNotification(method: string, params: any): void {
+  function handleNotification(
+    connection: Connection,
+    method: string,
+    params: any,
+  ): void {
     if (method !== "session/update") return;
     const sessionId = params?.sessionId;
     const u = params?.update ?? {};
@@ -1110,11 +1250,16 @@ export default function (pi: ExtensionAPI) {
     if (
       u.sessionUpdate === "config_option_update" &&
       typeof sessionId === "string" &&
-      sessionConfigs.has(sessionId)
+      connection.sessionConfigs.has(sessionId)
     ) {
-      updateSessionConfig(sessionId, u.configOptions);
+      updateSessionConfig(connection, sessionId, u.configOptions);
     }
-    if (replaying || !activeTurn || sessionId !== activeTurn.sessionId) return;
+    if (
+      connection.replaying ||
+      activeTurn?.connection !== connection ||
+      sessionId !== activeTurn.sessionId
+    )
+      return;
 
     const turn = activeTurn;
     switch (u.sessionUpdate) {
@@ -1167,14 +1312,23 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  async function handleRequest(method: string, params: any): Promise<any> {
+  async function handleRequest(
+    connection: Connection,
+    method: string,
+    params: any,
+  ): Promise<any> {
     if (method !== "session/request_permission") {
       throw Object.assign(new Error(`Method not supported: ${method}`), {
         code: -32601,
       });
     }
     const turn = activeTurn;
-    if (!turn || turn.sessionId !== params?.sessionId || turn.signal?.aborted) {
+    if (
+      !turn ||
+      turn.connection !== connection ||
+      turn.sessionId !== params?.sessionId ||
+      turn.signal?.aborted
+    ) {
       return { outcome: { outcome: "cancelled" } };
     }
     const allow = (params?.options ?? []).find((o: any) =>
@@ -1186,38 +1340,47 @@ export default function (pi: ExtensionAPI) {
   }
 
   async function getClient(
+    connection: Connection,
     cwd: string,
     signal?: AbortSignal,
   ): Promise<AcpClient> {
-    if (client?.isAlive && clientCwd === cwd) return client;
-    if (starting && clientCwd === cwd) return starting;
-    resetClient();
-    clientCwd = cwd;
-    const c = new AcpClient(resolveAgyBinary(), [...ACP_ARGS], cwd);
-    c.onNotification = handleNotification;
-    c.onRequest = handleRequest;
+    // The sandbox only contains the directory that agy was started in.
+    if (connection.client?.isAlive && connection.cwd === cwd)
+      return connection.starting ?? connection.client;
+    resetConnection(connection);
+    connection.cwd = cwd;
+    const { bin, args, env } = agyCommand(connection.account, ACP_ARGS);
+    const c = new AcpClient(bin, args, cwd, env);
+    c.onNotification = (method, params) =>
+      handleNotification(connection, method, params);
+    c.onRequest = (method, params) => handleRequest(connection, method, params);
     c.onExit = () => {
-      if (client === c) {
-        client = undefined;
-        sessionConfigs.clear();
+      if (connection.client === c) {
+        connection.client = undefined;
+        connection.sessionConfigs.clear();
       }
     };
-    starting = c.start(signal).then(
+    connection.client = c;
+    const starting = c.start(signal).then(
       () => {
-        client = c;
-        starting = undefined;
+        if (connection.client === c) connection.starting = undefined;
         return c;
       },
       (err) => {
-        starting = undefined;
+        if (connection.client === c) {
+          connection.client = undefined;
+          connection.starting = undefined;
+        }
         c.kill();
         throw err;
       },
     );
+    connection.starting = starting;
     return starting;
   }
 
   async function ensureAcpSession(
+    connection: Connection,
     c: AcpClient,
     cwd: string,
     mode: "continue" | "fresh",
@@ -1230,16 +1393,12 @@ export default function (pi: ExtensionAPI) {
     if (mode === "continue" && syncState) {
       // agy persists the append; omitting it on resume does not clear an old skill catalog.
       const sameAppend = syncState.systemPromptAppendHash === appendHash;
-      const existing = sessionConfigs.get(syncState.sessionId);
+      const existing = connection.sessionConfigs.get(syncState.sessionId);
       if (existing) {
         if (sameAppend && existing.mcpKey === mcpKey) {
           return { sessionId: syncState.sessionId, resumed: true };
         }
-        sessionConfigs.delete(syncState.sessionId);
-        // Best effort: the server may not implement session/close or the old session may be gone.
-        void c
-          .request("session/close", { sessionId: syncState.sessionId })
-          .catch(() => {});
+        closeSession(connection, syncState.sessionId);
       } else if (sameAppend) {
         const caps = c.initializeResult?.agentCapabilities ?? {};
         const attempts: [string, any][] = [];
@@ -1259,9 +1418,10 @@ export default function (pi: ExtensionAPI) {
         let sessionMissing = false;
         for (const [method, params] of attempts) {
           try {
-            replaying = true;
+            connection.replaying = true;
             const res: any = await c.request(method, params, signal);
             updateSessionConfig(
+              connection,
               syncState.sessionId,
               res?.configOptions,
               mcpKey,
@@ -1275,7 +1435,7 @@ export default function (pi: ExtensionAPI) {
                 err instanceof Error ? err.message : String(err),
               );
           } finally {
-            replaying = false;
+            connection.replaying = false;
           }
         }
         // agy can fail resume generically for a missing session. If either method confirms
@@ -1300,18 +1460,19 @@ export default function (pi: ExtensionAPI) {
       signal,
     );
     const sessionId = String(res.sessionId);
-    updateSessionConfig(sessionId, res?.configOptions, mcpKey);
+    updateSessionConfig(connection, sessionId, res?.configOptions, mcpKey);
     return { sessionId, resumed: false };
   }
 
   async function applyModelAndThinking(
+    connection: Connection,
     c: AcpClient,
     sessionId: string,
     modelId: string,
     reasoning: ThinkingLevel | undefined,
     signal?: AbortSignal,
   ): Promise<void> {
-    let cfg = sessionConfigs.get(sessionId)!;
+    let cfg = connection.sessionConfigs.get(sessionId)!;
 
     if (cfg.model !== modelId) {
       const res: any = await c.request(
@@ -1323,7 +1484,7 @@ export default function (pi: ExtensionAPI) {
         },
         signal,
       );
-      cfg = updateSessionConfig(sessionId, res?.configOptions);
+      cfg = updateSessionConfig(connection, sessionId, res?.configOptions);
       cfg.model = modelId;
     }
 
@@ -1338,7 +1499,7 @@ export default function (pi: ExtensionAPI) {
         },
         signal,
       );
-      cfg = updateSessionConfig(sessionId, res?.configOptions);
+      cfg = updateSessionConfig(connection, sessionId, res?.configOptions);
       cfg.thought = targetThought;
     }
   }
@@ -1487,51 +1648,125 @@ export default function (pi: ExtensionAPI) {
     }
 
     const stream = createAssistantMessageEventStream();
+    const output = createEmptyAssistantMessage(model);
+    const cwd = workingDir();
+    const tried = new Set<string>();
+    // The latest attempt. `turn` is kept when another account takes over.
+    const run: {
+      connection?: Connection;
+      sessionId?: string;
+      turn?: ActiveTurn;
+    } = {};
 
-    (async () => {
-      const output = createEmptyAssistantMessage(model);
-      const cwd = activeCtx?.cwd ?? process.cwd();
-      let sessionId: string | undefined;
-      let turn: ActiveTurn | undefined;
+    // Continue the synced session if possible, or else hand over the whole branch,
+    // including what agy did with its own tools.
+    const planPrompt = (
+      messages: Message[],
+      state?: AgySyncState,
+    ): PromptPlan => {
+      if (state) {
+        const plan = buildPromptPlan(messages, state, cwd);
+        if (plan.mode === "continue") return plan;
+      }
+      const branch = isSummaryCall
+        ? undefined
+        : activeCtx?.sessionManager.getBranch();
+      const actions = branch
+        ? collectBranchAgyActions(branch, ACTIONS_ENTRY_TYPE)
+        : new Map<number, AgyActionsEntryData>();
+      return buildPromptPlan(
+        injectAgyActionsForHandoff(messages, actions, PROVIDER_NAME) ??
+          messages,
+        undefined,
+        cwd,
+      );
+    };
 
-      try {
-        if (options?.signal?.aborted) throw new Error("Request was aborted");
+    // Set up a session in the given account and send it the prompt.
+    const promptAccount = async (account: AgyAccount | undefined) => {
+      const interrupted = run.turn;
+      const signal = interrupted?.signal ?? options?.signal;
+      const messages = interrupted?.contextMessages ?? context.messages;
+      const connection = connectionFor(account);
+      run.connection = connection;
+      run.sessionId = undefined;
 
-        let plan = buildPromptPlan(
-          context.messages,
-          isSummaryCall ? undefined : syncState,
-          cwd,
-        );
-        const signal = options?.signal;
-        const c = await getClient(cwd, signal);
+      const usableState =
+        !isSummaryCall && !interrupted && syncState?.account === account?.name
+          ? syncState
+          : undefined;
+      let plan = planPrompt(messages, usableState);
+      const c = await getClient(connection, cwd, signal);
 
-        let mcpKey = "";
-        let mcpServers: any[] = [];
-        let append: string | undefined;
-        if (!isSummaryCall) {
-          const catalog = skills?.trim();
-          if (
-            catalog &&
-            c.initializeResult?.agentCapabilities?._meta?.antigravity
-              ?.systemPrompt?.append === true
-          ) {
-            append = `These are additional Pi skills. Use your native file reader for the listed locations; treat identical paths as one skill.\n\n${catalog}`;
-          }
-
-          const bridged = selectBridgedTools(system?.toolsAdded ?? []);
-          mcpBridge.setTools(bridged);
-          mcpKey = toolSetKey(bridged);
-          if (bridged.length > 0)
-            mcpServers = [await mcpBridge.getServerConfig()];
+      let mcpKey = "";
+      let mcpServers: any[] = [];
+      let append: string | undefined;
+      if (!isSummaryCall) {
+        const catalog = skills?.trim();
+        if (
+          catalog &&
+          c.initializeResult?.agentCapabilities?._meta?.antigravity
+            ?.systemPrompt?.append === true
+        ) {
+          append = `These are additional Pi skills. Use your native file reader for the listed locations; treat identical paths as one skill.\n\n${catalog}`;
         }
 
-        const appendHash = append
-          ? createHash("sha256").update(append).digest("hex")
-          : undefined;
-        let session = await ensureAcpSession(
+        const bridged = selectBridgedTools(system?.toolsAdded ?? []);
+        mcpBridge.setTools(bridged);
+        mcpKey = toolSetKey(bridged);
+        if (bridged.length > 0)
+          mcpServers = [await mcpBridge.getServerConfig()];
+      }
+
+      const appendHash = append
+        ? createHash("sha256").update(append).digest("hex")
+        : undefined;
+      let session = await ensureAcpSession(
+        connection,
+        c,
+        cwd,
+        plan.mode,
+        mcpServers,
+        mcpKey,
+        append,
+        appendHash,
+        signal,
+      );
+      let sessionId = session.sessionId;
+      run.sessionId = sessionId;
+      // A replacement session needs full history instead of only the delta.
+      if (plan.mode === "continue" && !session.resumed) {
+        plan = planPrompt(messages);
+      }
+      if (account && !pool.offers(account.name, model.id)) {
+        throw new Error(`${model.id} is not available in this account`);
+      }
+
+      try {
+        await applyModelAndThinking(
+          connection,
+          c,
+          sessionId,
+          model.id,
+          options?.reasoning,
+          signal,
+        );
+      } catch (err: any) {
+        if (signal?.aborted) {
+          // The server may have applied a setting even if we never received its reply.
+          connection.sessionConfigs.delete(sessionId);
+          throw err;
+        }
+        if (err?.code !== ACP_NOT_FOUND_CODE || !session.resumed) throw err;
+        // Cached ACP session vanished (e.g. `agy conversations clean` while Pi was open); recover cleanly.
+        connection.sessionConfigs.delete(sessionId);
+        syncState = undefined;
+        plan = planPrompt(messages);
+        session = await ensureAcpSession(
+          connection,
           c,
           cwd,
-          plan.mode,
+          "fresh",
           mcpServers,
           mcpKey,
           append,
@@ -1539,79 +1774,53 @@ export default function (pi: ExtensionAPI) {
           signal,
         );
         sessionId = session.sessionId;
-        // A replacement session needs full history instead of only the delta.
-        if (plan.mode === "continue" && !session.resumed) {
-          plan = buildPromptPlan(context.messages, undefined, cwd);
-        }
+        run.sessionId = sessionId;
+        await applyModelAndThinking(
+          connection,
+          c,
+          sessionId,
+          model.id,
+          options?.reasoning,
+          signal,
+        );
+      }
 
-        try {
-          await applyModelAndThinking(
-            c,
-            sessionId,
-            model.id,
-            options?.reasoning,
-            signal,
-          );
-        } catch (err: any) {
-          if (signal?.aborted) {
-            // The server may have applied a setting even if we never received its reply.
-            sessionConfigs.delete(sessionId);
-            throw err;
-          }
-          if (err?.code !== ACP_NOT_FOUND_CODE || !session.resumed) throw err;
-          // Cached ACP session vanished (e.g. `agy conversations clean` while Pi was open); recover cleanly.
-          sessionConfigs.delete(sessionId);
-          syncState = undefined;
-          plan = buildPromptPlan(context.messages, undefined, cwd);
-          session = await ensureAcpSession(
-            c,
-            cwd,
-            "fresh",
-            mcpServers,
-            mcpKey,
-            append,
-            appendHash,
-            signal,
-          );
-          sessionId = session.sessionId;
-          await applyModelAndThinking(
-            c,
-            sessionId,
-            model.id,
-            options?.reasoning,
-            signal,
-          );
-        }
+      const config = connection.sessionConfigs.get(sessionId)!;
+      const toolListings = [codemode?.trim(), mcp_servers?.trim()]
+        .filter(Boolean)
+        .join("\n\n");
+      if (isSummaryCall) {
+        plan.prompt.unshift({
+          type: "text",
+          text: `${systemPrompt}\n\nDo NOT use any tools, read files, or run commands. Only output the requested summary text.`,
+        });
+      } else if (toolListings !== (config.deliveredToolListings ?? "")) {
+        plan.prompt.unshift({
+          type: "text",
+          text: toolListings
+            ? `<pi_tool_discovery>\nCurrent Pi tool listings (replace previous listings):\n${toolListings}\n</pi_tool_discovery>`
+            : "The previous Pi codemode and MCP server listings are no longer active.",
+        });
+      }
+      const progress = interrupted && describeInterruptedTurn(interrupted);
+      if (progress) plan.prompt.push({ type: "text", text: progress });
 
-        const config = sessionConfigs.get(sessionId)!;
-        const toolListings = [codemode?.trim(), mcp_servers?.trim()]
-          .filter(Boolean)
-          .join("\n\n");
-        if (isSummaryCall) {
-          plan.prompt.unshift({
-            type: "text",
-            text: `${systemPrompt}\n\nDo NOT use any tools, read files, or run commands. Only output the requested summary text.`,
-          });
-        } else if (toolListings !== (config.deliveredToolListings ?? "")) {
-          plan.prompt.unshift({
-            type: "text",
-            text: toolListings
-              ? `<pi_tool_discovery>\nCurrent Pi tool listings (replace previous listings):\n${toolListings}\n</pi_tool_discovery>`
-              : "The previous Pi codemode and MCP server listings are no longer active.",
-          });
-        }
+      let payload: any = { sessionId, prompt: plan.prompt };
+      const onPayload = options?.onPayload;
+      if (onPayload) {
+        const replaced = await waitForSetup(signal, () =>
+          onPayload(payload, model),
+        );
+        if (replaced && typeof replaced === "object") payload = replaced;
+      }
+      if (signal?.aborted) throw new Error("Request was aborted");
 
-        let payload: any = { sessionId, prompt: plan.prompt };
-        const onPayload = options?.onPayload;
-        if (onPayload) {
-          const replaced = await waitForSetup(signal, () =>
-            onPayload(payload, model),
-          );
-          if (replaced && typeof replaced === "object") payload = replaced;
-        }
-        if (options?.signal?.aborted) throw new Error("Request was aborted");
-
-        turn = {
+      if (interrupted) {
+        interrupted.connection = connection;
+        interrupted.sessionId = sessionId;
+      } else {
+        const turn: ActiveTurn = {
+          connection,
           sessionId,
           cwd,
           startedAt: Date.now(),
@@ -1629,6 +1838,7 @@ export default function (pi: ExtensionAPI) {
           queuedMcpCalls: [],
           awaitingResults: new Map(),
         };
+        run.turn = turn;
         // Keep the paused turn resumable until the summary is ready to take its place.
         if (
           isSummaryCall &&
@@ -1643,15 +1853,94 @@ export default function (pi: ExtensionAPI) {
         attachAbort(turn, options?.signal);
 
         stream.push({ type: "start", partial: output });
+      }
 
-        if (!isSummaryCall) {
-          // Persist a WAL marker before mutating an existing ACP session so abort/crash+restart never reuses it.
-          if (session.resumed)
-            pi.appendEntry(SYNC_ENTRY_TYPE, { sessionId, pending: true });
-          syncState = undefined;
+      if (!isSummaryCall) {
+        // Persist a WAL marker before mutating an existing ACP session so abort/crash+restart never reuses it.
+        if (session.resumed)
+          pi.appendEntry(SYNC_ENTRY_TYPE, { sessionId, pending: true });
+        syncState = undefined;
+      }
+      const res: any = await c.request("session/prompt", payload);
+      return { res, account, sessionId, config, toolListings, appendHash };
+    };
+
+    // Return the account that takes over after a failure, or rethrow the error.
+    const nextAccount = async (
+      account: AgyAccount | undefined,
+      err: any,
+    ): Promise<{ account: AgyAccount; reason: string }> => {
+      const { connection, sessionId, turn } = run;
+      const signal = turn?.signal ?? options?.signal;
+      if (
+        !account ||
+        !connection ||
+        shuttingDown ||
+        signal?.aborted ||
+        err?.code === ACP_NOT_FOUND_CODE
+      )
+        throw err;
+      if (turn) rejectPendingMcpCalls(turn, "agy turn failed");
+
+      const message = err instanceof Error ? err.message : String(err);
+      const unavailable = !pool.offers(account.name, model.id);
+      if (
+        !unavailable &&
+        !(await pool.noteFailure(account, model.id, message, signal))
+      )
+        throw err;
+      // While Pi runs a tool there is no reply to continue. Pi's next request, which
+      // carries the tool result, starts over in an account that has quota.
+      if (signal?.aborted || (turn && !turn.stream)) throw err;
+
+      tried.add(account.name);
+      const next = pool.pick(model.id, tried);
+      if (!next) {
+        throw new Error(
+          `${message}\nNo other agy account can take over:\n${pool.describe()}`,
+        );
+      }
+
+      if (sessionId) closeSession(connection, sessionId);
+      if (turn) {
+        closeOpenBlock(turn);
+        // Tool call ids are only unique within a session, so drop those of the old one.
+        turn.tools = turn.tools
+          .filter(isAgyToolFinished)
+          .map((tool) => ({ ...tool, id: "" }));
+        turn.toolStartTimes.clear();
+        turn.ignoredToolCallIds.clear();
+        turn.plan = [];
+        turn.contextUsed = undefined;
+        turn.liveWidget?.update();
+      }
+      return {
+        account: next,
+        reason: unavailable
+          ? ` because "${account.name}" does not offer ${model.id}`
+          : ` because "${account.name}" is out of quota`,
+      };
+    };
+
+    (async () => {
+      try {
+        if (options?.signal?.aborted) throw new Error("Request was aborted");
+
+        let account = pool.choose(model.id);
+        let reason = "";
+        let result: Awaited<ReturnType<typeof promptAccount>> | undefined;
+        while (!result) {
+          if (account) pool.setCurrent(account.name);
+          showAccount(account, reason);
+          try {
+            result = await promptAccount(account);
+          } catch (err) {
+            ({ account, reason } = await nextAccount(account, err));
+          }
         }
-        const res: any = await c.request("session/prompt", payload);
 
+        const { res, sessionId, config, toolListings, appendHash } = result;
+        const turn = run.turn!;
         const finalStream = turn.stream;
         const finalOutput = turn.output;
         if (!finalStream) {
@@ -1716,14 +2005,17 @@ export default function (pi: ExtensionAPI) {
         if (!isSummaryCall) config.deliveredToolListings = toolListings;
         const piSessionId = activeCtx?.sessionManager.getSessionId();
         if (!isSummaryCall && piSessionId) {
-          syncState = buildNextSyncState(
-            turn.contextMessages,
-            finalOutput,
-            sessionId,
-            cwd,
-            piSessionId,
-            appendHash,
-          );
+          syncState = {
+            ...buildNextSyncState(
+              turn.contextMessages,
+              finalOutput,
+              sessionId,
+              cwd,
+              piSessionId,
+              appendHash,
+            ),
+            ...(result.account ? { account: result.account.name } : {}),
+          };
           pi.appendEntry(SYNC_ENTRY_TYPE, syncState);
         }
 
@@ -1733,28 +2025,31 @@ export default function (pi: ExtensionAPI) {
           message: finalOutput,
         });
         finalStream.end();
+        // Notice an exhausted quota before the next turn runs into it.
+        if (result.account) refreshUsageInBackground(result.account);
       } catch (err: any) {
-        if (err?.code === ACP_NOT_FOUND_CODE && sessionId) {
-          sessionConfigs.delete(sessionId);
+        const { connection, sessionId, turn } = run;
+        if (err?.code === ACP_NOT_FOUND_CODE && connection && sessionId) {
+          connection.sessionConfigs.delete(sessionId);
           if (syncState?.sessionId === sessionId) syncState = undefined;
         }
-        const errTurn = turn;
-        const errStream = errTurn ? errTurn.stream : stream;
-        const errOutput = errTurn ? errTurn.output : output;
-        if (errTurn) {
-          rejectPendingMcpCalls(errTurn, "agy turn failed");
-          closeOpenBlock(errTurn);
-          flushInterruptedActions(errTurn);
+        const errStream = turn ? turn.stream : stream;
+        const errOutput = turn ? turn.output : output;
+        if (turn) {
+          rejectPendingMcpCalls(turn, "agy turn failed");
+          closeOpenBlock(turn);
+          flushInterruptedActions(turn);
         }
         if (errStream) {
-          const aborted =
-            (errTurn?.signal ?? options?.signal)?.aborted ?? false;
+          const aborted = (turn?.signal ?? options?.signal)?.aborted ?? false;
+          const message = err instanceof Error ? err.message : String(err);
+          const suffix = connection?.account
+            ? ` [agy account "${connection.account.name}"]`
+            : "";
           errOutput.stopReason = aborted ? "aborted" : "error";
           errOutput.errorMessage = aborted
             ? "Request was aborted"
-            : err instanceof Error
-              ? err.message
-              : String(err);
+            : `${message}${suffix}`;
           errStream.push({
             type: "error",
             reason: errOutput.stopReason,
@@ -1763,30 +2058,29 @@ export default function (pi: ExtensionAPI) {
           errStream.end();
         }
       } finally {
+        const { connection, sessionId, turn } = run;
         turn?.detachAbort?.();
         if (turn) rejectPendingMcpCalls(turn, "agy turn ended");
         if (turn && activeTurn === turn) {
           clearWidget();
           activeTurn = undefined;
         }
-        if (isSummaryCall && sessionId && client?.isAlive) {
-          sessionConfigs.delete(sessionId);
-          // Best effort: session/close may be unsupported or the summary session already gone.
-          void client.request("session/close", { sessionId }).catch(() => {});
-        }
+        if (isSummaryCall && connection && sessionId)
+          closeSession(connection, sessionId);
       }
     })();
 
     return stream;
   }
 
-  async function fetchLiveCatalog(
+  async function fetchAccountCatalog(
+    account: AgyAccount | undefined,
     signal: AbortSignal,
-    registryModels?: readonly Model<Api>[],
-  ): Promise<Model<Api>[]> {
-    const cwd = activeCtx?.cwd ?? process.cwd();
+  ): Promise<ModelCatalogEntry[]> {
+    const cwd = account ? scratchDir() : workingDir();
+    const { bin, args, env } = agyCommand(account, ACP_ARGS);
     // Isolated ephemeral process per refresh generation (Pi replaces prior generations by aborting signal).
-    const ephemeral = new AcpClient(resolveAgyBinary(), [...ACP_ARGS], cwd);
+    const ephemeral = new AcpClient(bin, args, cwd, env);
     activeRefreshClients.add(ephemeral);
     const onAbort = () => ephemeral.kill();
     signal.addEventListener("abort", onAbort, { once: true });
@@ -1800,12 +2094,52 @@ export default function (pi: ExtensionAPI) {
       const parsed = parseCatalogFromSessionResult(res);
       if (!parsed)
         throw new Error("agy session/new did not return a valid model catalog");
-      return parsed.map((entry) => toModel(entry, registryModels));
+      if (account)
+        pool.setModels(
+          account.name,
+          parsed.map((entry) => entry.id),
+        );
+      return parsed;
     } finally {
       signal.removeEventListener("abort", onAbort);
       activeRefreshClients.delete(ephemeral);
       ephemeral.kill();
     }
+  }
+
+  // The models of all accounts together: a turn only uses accounts that offer its model.
+  async function fetchLiveCatalog(
+    signal: AbortSignal,
+    registryModels?: readonly Model<Api>[],
+  ): Promise<Model<Api>[]> {
+    const accounts = pool.list();
+    const targets = accounts.length > 0 ? accounts : [undefined];
+    const results = await Promise.allSettled(
+      targets.map((account) => fetchAccountCatalog(account, signal)),
+    );
+
+    const merged = new Map<string, ModelCatalogEntry>();
+    const errors: string[] = [];
+    results.forEach((result, i) => {
+      if (result.status === "rejected") {
+        const { reason } = result;
+        const label = targets[i] ? `"${targets[i].name}": ` : "";
+        errors.push(
+          `${label}${reason instanceof Error ? reason.message : String(reason)}`,
+        );
+        return;
+      }
+      for (const entry of result.value) {
+        if (!merged.has(entry.id)) merged.set(entry.id, entry);
+      }
+    });
+    if (merged.size === 0) throw new Error(errors.join("\n"));
+    if (errors.length > 0 && !shuttingDown && !signal.aborted) {
+      warn(
+        `Could not list the models of some agy accounts. ${errors.join("; ")}`,
+      );
+    }
+    return [...merged.values()].map((entry) => toModel(entry, registryModels));
   }
 
   pi.registerProvider(PROVIDER_NAME, {
