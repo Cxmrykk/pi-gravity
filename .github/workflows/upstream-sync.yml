@@ -1,0 +1,263 @@
+name: Upstream sync
+
+# The agent is configured in the repository settings, under
+# "Secrets and variables" > "Actions":
+#   secret    AGENT_BASE_URL       endpoint, for example https://example.com/v1
+#   secret    AGENT_API_KEY        key for the endpoint
+#   variable  AGENT_MODEL          model ID
+#   variable  AGENT_API            optional, API type (default: openai-completions)
+#   variable  AGENT_MODEL_OPTIONS  optional, more settings for Pi's models.json as JSON
+
+on:
+  # GitHub does not notify forks about upstream pushes, so look for them.
+  schedule:
+    - cron: "23 */6 * * *"
+  # Also reconsiders upstream commits from a pull request that was closed, and
+  # checks the agent's settings if there is nothing to review.
+  workflow_dispatch:
+  # "/agent ..." on the pull request talks to the agent.
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+# Run one sync at a time, without letting unrelated comments replace a waiting one.
+concurrency:
+  group: ${{ github.event_name == 'issue_comment' && !startsWith(github.event.comment.body, '/agent') && github.run_id || 'upstream-sync' }}
+
+env:
+  UPSTREAM: alvivar/pi-gravity
+  UPSTREAM_BRANCH: master
+  PI_VERSION: 1.8.0
+
+jobs:
+  # Has the API key, but cannot write to the repository. The agent has no shell.
+  propose:
+    if: >-
+      github.event_name != 'issue_comment' ||
+      (github.event.issue.pull_request &&
+      github.event.comment.author_association == 'OWNER' &&
+      startsWith(github.event.comment.body, '/agent'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      mode: ${{ steps.prepare.outputs.mode }}
+      pr: ${{ steps.prepare.outputs.pr }}
+      upstream: ${{ steps.prepare.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Look for work
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT: ${{ github.event.comment.body }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          # Keep our own copy, because this merges upstream into the working directory
+          cp .github/upstream-sync/guard.ts "$RUNNER_TEMP/guard.ts"
+          bash .github/upstream-sync/prepare.sh
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: steps.prepare.outputs.mode || github.event_name == 'workflow_dispatch'
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install Pi
+        if: steps.prepare.outputs.mode || github.event_name == 'workflow_dispatch'
+        working-directory: ${{ runner.temp }}
+        run: npm install -g --ignore-scripts "@earendil-works/pi-coding-agent@$PI_VERSION"
+
+      # Extensions, settings and context files in the repository may come from
+      # upstream, so they are not loaded.
+      - name: Run the agent
+        if: steps.prepare.outputs.mode || github.event_name == 'workflow_dispatch'
+        env:
+          MODE: ${{ steps.prepare.outputs.mode }}
+          AGENT_BASE_URL: ${{ secrets.AGENT_BASE_URL }}
+          AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
+          AGENT_MODEL: ${{ vars.AGENT_MODEL }}
+          AGENT_API: ${{ vars.AGENT_API || 'openai-completions' }}
+          AGENT_MODEL_OPTIONS: ${{ vars.AGENT_MODEL_OPTIONS || '{}' }}
+          PI_CODING_AGENT_DIR: ${{ runner.temp }}/pi
+        run: |
+          for setting in AGENT_BASE_URL AGENT_API_KEY AGENT_MODEL; do
+            if [ -z "${!setting}" ]; then
+              echo "::error::$setting is not set in the repository's Actions settings"
+              exit 1
+            fi
+          done
+
+          mkdir -m 700 "$PI_CODING_AGENT_DIR"
+          jq -n '{
+            providers: {
+              agent: {
+                baseUrl: env.AGENT_BASE_URL,
+                api: env.AGENT_API,
+                apiKey: env.AGENT_API_KEY,
+                models: [{ id: env.AGENT_MODEL } + (env.AGENT_MODEL_OPTIONS | fromjson)]
+              }
+            }
+          }' > "$PI_CODING_AGENT_DIR/models.json"
+
+          prompt=.upstream-sync/prompt.md
+          if [ -z "$MODE" ]; then
+            prompt="$RUNNER_TEMP/check.md"
+            echo "This is a connection test. Reply with OK and do nothing else." > "$prompt"
+          fi
+
+          pi -p \
+            --provider agent --model "$AGENT_MODEL" \
+            --tools read,grep,find,ls,edit,write \
+            --no-extensions --extension "$RUNNER_TEMP/guard.ts" \
+            --no-skills --no-prompt-templates --no-context-files \
+            --no-approve --no-session \
+            < "$prompt"
+
+      - name: Commit the proposal
+        if: steps.prepare.outputs.mode
+        env:
+          MODE: ${{ steps.prepare.outputs.mode }}
+          START: ${{ steps.prepare.outputs.start }}
+          UPSTREAM_SHA: ${{ steps.prepare.outputs.upstream }}
+        run: |
+          if [ ! -s .upstream-sync/report.md ]; then
+            echo "::error::The agent did not write a report"
+            exit 1
+          fi
+
+          git add -A
+          if [ -s .upstream-sync/delete.txt ]; then
+            git rm -rqf --ignore-unmatch --pathspec-from-file=.upstream-sync/delete.txt
+          fi
+          # Automation is only ever changed by the maintainer
+          git rm -rqf --ignore-unmatch .github
+          git checkout -q "$START" -- .github
+
+          if git grep --cached -nE '^(<<<<<<<|>>>>>>>) '; then
+            echo "::error::The agent left merge conflicts behind"
+            exit 1
+          fi
+
+          if [ "$MODE" = sync ]; then
+            git -c core.hooksPath=/dev/null commit -q \
+              -m "Merge upstream $UPSTREAM@${UPSTREAM_SHA:0:7}"
+          elif ! git diff --cached --quiet; then
+            git -c core.hooksPath=/dev/null commit -q -m "Revise upstream sync"
+          fi
+
+          mkdir "$RUNNER_TEMP/proposal"
+          cp .upstream-sync/report.md "$RUNNER_TEMP/proposal/"
+          git bundle create "$RUNNER_TEMP/proposal/sync.bundle" origin/master..upstream-sync
+
+      - uses: actions/upload-artifact@v6
+        if: steps.prepare.outputs.mode
+        with:
+          name: proposal
+          path: ${{ runner.temp }}/proposal
+          retention-days: 7
+
+  # Runs code from upstream and the agent, so it gets no secrets.
+  test:
+    needs: propose
+    if: needs.propose.outputs.mode
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.test.outputs.result }}
+      log: ${{ steps.test.outputs.log }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: proposal
+          path: ${{ runner.temp }}/proposal
+      - name: Test the proposal
+        id: test
+        run: |
+          git fetch -q "$RUNNER_TEMP/proposal/sync.bundle" upstream-sync
+          git checkout -q FETCH_HEAD
+
+          result=passed
+          { npm ci --ignore-scripts && npm test; } > "$RUNNER_TEMP/test.log" 2>&1 || result=failed
+          cat "$RUNNER_TEMP/test.log"
+
+          delimiter=$(openssl rand -hex 16)
+          {
+            echo "result=$result"
+            echo "log<<$delimiter"
+            tail -n 60 "$RUNNER_TEMP/test.log" | tail -c 10000
+            echo
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+
+  # Can write to the repository, but runs no code from the proposal.
+  publish:
+    needs: [propose, test]
+    if: ${{ !cancelled() && needs.propose.result == 'success' && needs.propose.outputs.mode }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: master
+          fetch-depth: 0
+      - uses: actions/download-artifact@v7
+        with:
+          name: proposal
+          path: ${{ runner.temp }}/proposal
+      - name: Update the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.propose.outputs.pr }}
+          UPSTREAM_SHA: ${{ needs.propose.outputs.upstream }}
+          TEST_RESULT: ${{ needs.test.outputs.result }}
+          TEST_LOG: ${{ needs.test.outputs.log }}
+        run: |
+          git fetch -q "$RUNNER_TEMP/proposal/sync.bundle" upstream-sync:upstream-sync
+
+          body="$RUNNER_TEMP/body.md"
+          {
+            head -c 45000 "$RUNNER_TEMP/proposal/report.md"
+            printf '\n\n---\n\n**Tests:** %s\n' "${TEST_RESULT:-did not finish}"
+            if [ "$TEST_RESULT" != passed ]; then
+              printf '\n~~~~text\n%s\n~~~~\n' "$TEST_LOG"
+            fi
+            printf '\nReply with `/agent <instructions>` to ask questions or request changes. '
+            printf 'Merge with a **merge commit** to accept, or close to decline.\n'
+          } > "$body"
+
+          # Always name the repository: gh would otherwise pick the upstream one
+          if [ -n "$PR" ]; then
+            git push origin upstream-sync
+            gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file "$body"
+          else
+            # Whatever is on the branch belongs to a finished pull request
+            git push --force origin upstream-sync
+            gh pr create --repo "$GITHUB_REPOSITORY" \
+              --base master --head upstream-sync \
+              --title "Upstream sync: ${UPSTREAM_SHA:0:7}" \
+              --assignee "$GITHUB_REPOSITORY_OWNER" \
+              --body-file "$body"
+          fi
