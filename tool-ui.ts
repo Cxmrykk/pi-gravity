@@ -32,7 +32,7 @@ export interface LiveToolWidgetComponent extends Component {
 }
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const MAX_LIVE_ROWS = 6;
+const MAX_LIVE_ROWS = 8;
 const MAX_COLLAPSED_ROWS = 4;
 export const MAX_STORED_TOOLS = 50;
 const MAX_PREVIEW_LINES = 6;
