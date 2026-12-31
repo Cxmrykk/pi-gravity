@@ -18,18 +18,22 @@ A fork of [pi-gravity](https://github.com/alvivar/pi-gravity) 0.3.3, which adds 
 ### Install
 
 ```bash
-pi install /path/to/pi-antigravity-bwrap
+pi install git:github.com/Cxmrykk/pi-gravity-bwrap
 ```
 
-Remove the original `pi-gravity` first, because both register the `agy` provider. Then start Pi in a project directory and pick any `agy/*` model with `/model`.
+`pi install https://github.com/Cxmrykk/pi-gravity-bwrap` is equivalent. Add `--local` (`-l`) to declare the package in the current project's `.pi/settings.json` instead.
+
+Remove the original `pi-gravity` first (`pi remove git:github.com/alvivar/pi-gravity`), because both register the `agy` provider. Then start Pi in a project directory and pick any `agy/*` model with `/model`.
+
+To update, run `pi update --extensions`; to remove, run `pi remove git:github.com/Cxmrykk/pi-gravity-bwrap`.
 
 ### Accounts
 
-Accounts are managed with `bin/agy-accounts.sh`. Existing ones are used as they are. To add another, run this from a project directory:
+Accounts are managed with the `bin/agy-accounts.sh` script of the installed package, which lives in `~/.pi/agent/git/github.com/Cxmrykk/pi-gravity-bwrap/`. Existing ones are used as they are. To add another, run this from a project directory:
 
 ```bash
-bash /path/to/pi-antigravity-bwrap/bin/agy-accounts.sh add NAME
-bash /path/to/pi-antigravity-bwrap/bin/agy-accounts.sh run -a NAME   # sign in, then quit
+bash ~/.pi/agent/git/github.com/Cxmrykk/pi-gravity-bwrap/bin/agy-accounts.sh add NAME
+bash ~/.pi/agent/git/github.com/Cxmrykk/pi-gravity-bwrap/bin/agy-accounts.sh run -a NAME   # sign in, then quit
 ```
 
 Without any accounts, `agy` runs directly on the host, like in upstream `pi-gravity`.
