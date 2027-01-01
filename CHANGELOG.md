@@ -1,6 +1,6 @@
 ## Unreleased
 
-- Every prompt uses the account with the lowest weekly usage that offers the selected model. Previously Pi stayed in one account until its quota ran out. Using fresh accounts early also starts the countdown to their weekly reset.
+- New conversations start in the account with the lowest weekly usage that offers the selected model. They stay in that account, also when they are resumed, so that the `agy` session and its cached context can be reused. Another account only takes over when quota runs out, or when you select a model that the current account does not offer. Using fresh accounts early also starts the countdown to their weekly reset.
 - `/agy-usage` shows how much quota is used instead of how much is left: 0% is untouched and 100% is exhausted.
 - `/agy-accounts` shows the weekly usage of every account.
 - Removed `/agy-accounts use` and `PI_GRAVITY_ACCOUNT`, because accounts are chosen automatically. The default account of `agy-accounts.sh` no longer affects Pi.

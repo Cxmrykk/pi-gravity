@@ -231,9 +231,17 @@ export class AccountPool {
 		return accountsEnabled() ? readAccounts() : [];
 	}
 
-	/** Remember the account in use, which is preferred among equally used ones. */
+	/** Remember the account of this conversation, which choose() keeps as long as it is usable. */
 	setCurrent(name: string): void {
 		this.selected = name;
+	}
+
+	/** The account of this conversation, if it offers the model and has quota left. */
+	current(modelId: string): AgyAccount | undefined {
+		const pool = quotaPoolOf(modelId);
+		return this.list().find(
+			({ name }) => name === this.selected && this.offers(name, modelId) && !this.isBlocked(name, pool),
+		);
 	}
 
 	isBlocked(name: string, pool: QuotaPool): boolean {
@@ -255,9 +263,13 @@ export class AccountPool {
 		return this.candidates(modelId).find(({ name }) => !tried.has(name) && !this.isBlocked(name, pool));
 	}
 
-	/** Like pick(), but falls back to an exhausted account so that agy reports the real error. */
+	/**
+	 * The account for the next prompt: the one of this conversation if possible, because changing it
+	 * loses the cached context, or else the least used one. If all of them are exhausted, one is
+	 * returned anyway so that agy reports the real error.
+	 */
 	choose(modelId: string): AgyAccount | undefined {
-		return this.pick(modelId) ?? this.candidates(modelId)[0];
+		return this.current(modelId) ?? this.pick(modelId) ?? this.candidates(modelId)[0];
 	}
 
 	/**

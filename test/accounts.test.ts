@@ -71,7 +71,7 @@ test("reports how much quota is used", () => {
 	assert.match(report, /Weekly {2}█{20} 100% used/);
 });
 
-test("uses the least used account and continues in the next one when quota runs out", async () => {
+test("starts in the least used account and only leaves it when quota runs out", async () => {
 	const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-gravity-test-")));
 	const saved = { ...process.env };
 	const handlers = new Map<string, (event: unknown, ctx: any) => Promise<void>>();
@@ -112,47 +112,55 @@ esac
 		setQuotaLeft("alpha", 0.7);
 		setQuotaLeft("beta", 0.8);
 		const pool = new AccountPool();
+		await pool.refreshStale();
+		assert.equal(pool.choose("gemini-4-neon")?.name, "beta", "starts in the least used account");
 		pool.setCurrent("alpha");
-		await pool.refreshStale();
-		assert.equal(pool.choose("gemini-4-neon")?.name, "beta", "prefers the least used account");
-		setQuotaLeft("alpha", 0.8);
-		pool.expireUsage("alpha");
-		await pool.refreshStale();
-		assert.equal(pool.choose("gemini-4-neon")?.name, "alpha", "stays in the current account on a tie");
-		setQuotaLeft("alpha", 1);
-		pool.expireUsage("alpha");
-		await pool.refreshStale();
+		assert.equal(
+			pool.choose("gemini-4-neon")?.name,
+			"alpha",
+			"stays in the current account, even if another one is less used",
+		);
 		pool.setModels("alpha", ["gemini-4-neon"]);
 		pool.setModels("beta", ["gemini-4-neon", "gemini-only-in-beta"]);
 		assert.equal(
 			pool.choose("gemini-only-in-beta")?.name,
 			"beta",
-			"uses the account that offers the model, even if another one is less used",
+			"leaves the current account if it does not offer the model",
 		);
 		assert.equal(
 			await pool.noteFailure({ name: "alpha" }, "gemini-4-neon", "Suspended: Terms of Service violation"),
 			false,
 			"a policy refusal does not lead to another account",
 		);
+		setQuotaLeft("alpha", 0);
+		pool.expireUsage("alpha");
+		await pool.refreshStale();
+		assert.equal(pool.choose("gemini-4-neon")?.name, "beta", "leaves the current account if it is exhausted");
 
+		setQuotaLeft("alpha", 1);
 		setQuotaLeft("beta", 0.5);
-		extension({
-			on: (event: string, handler: any) => handlers.set(event, handler),
-			registerCommand: () => {},
-			registerEntryRenderer: () => {},
-			registerProvider: (_name: string, config: any) => {
-				provider = config;
-			},
-			appendEntry: (customType: string, value: unknown) =>
-				entries.push({ id: String(entries.length), type: "custom", customType, data: value }),
-			appendUsage: () => {},
-		} as any);
 		const ctx = {
 			cwd: project,
 			hasUI: false,
 			sessionManager: { getBranch: () => entries, getEntries: () => entries, getSessionId: () => "pi-session" },
 		};
-		await handlers.get("session_start")!({}, ctx);
+		// Like Pi, use a new instance of the extension whenever a session is opened
+		const openSession = async () => {
+			await handlers.get("session_shutdown")?.({}, {});
+			extension({
+				on: (event: string, handler: any) => handlers.set(event, handler),
+				registerCommand: () => {},
+				registerEntryRenderer: () => {},
+				registerProvider: (_name: string, config: any) => {
+					provider = config;
+				},
+				appendEntry: (customType: string, value: unknown) =>
+					entries.push({ id: String(entries.length), type: "custom", customType, data: value }),
+				appendUsage: () => {},
+			} as any);
+			await handlers.get("session_start")!({}, ctx);
+		};
+		await openSession();
 
 		const models = await provider.refreshModels({
 			allowNetwork: true,
@@ -181,12 +189,27 @@ esac
 		const sync = entries.filter((e) => e.customType === "pi-gravity-sync").at(-1);
 		assert.equal(sync.data.account, "beta");
 
+		const secondRequest = { role: "user", content: "SECOND_REQUEST", timestamp: 2 };
 		const second = await provider
-			.streamSimple(models[0], {
-				messages: [request, first, { role: "user", content: "SECOND_REQUEST", timestamp: 2 }],
-			})
+			.streamSimple(models[0], { messages: [request, first, secondRequest] })
 			.result();
 		assert.deepEqual(textOf(second), ["beta:s1:SECOND_REQUEST"], "stays in the same session");
+
+		// Alpha is now the least used account, and the new instance does not know that it was exhausted
+		setQuotaLeft("alpha", 1);
+		await openSession();
+		const third = await provider
+			.streamSimple(models[0], {
+				messages: [
+					request,
+					first,
+					secondRequest,
+					second,
+					{ role: "user", content: "THIRD_REQUEST", timestamp: 3 },
+				],
+			})
+			.result();
+		assert.match(textOf(third)[0]!, /^beta:[^]*THIRD_REQUEST/, "a resumed conversation stays in its account");
 	} finally {
 		await handlers.get("session_shutdown")?.({}, {});
 		for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];

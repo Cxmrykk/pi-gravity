@@ -1,6 +1,6 @@
 # pi-gravity-bwrap
 
-A fork of [pi-gravity](https://github.com/alvivar/pi-gravity) 0.3.3, which adds the models of Google Antigravity (`agy`) to [Pi](https://github.com/earendil-works/pi). This fork uses several `agy` accounts at once. Each one runs in its own [bubblewrap](https://github.com/containers/bubblewrap) sandbox. Every prompt goes to the account with the lowest usage, and another one takes over if it runs out of quota.
+A fork of [pi-gravity](https://github.com/alvivar/pi-gravity) 0.3.3, which adds the models of Google Antigravity (`agy`) to [Pi](https://github.com/earendil-works/pi). This fork uses several `agy` accounts at once. Each one runs in its own [bubblewrap](https://github.com/containers/bubblewrap) sandbox. Every new conversation starts in the account with the lowest usage and stays there, and another one takes over if it runs out of quota.
 
 > **Warning:** Google restricts third-party harnesses with consumer logins. It may also treat rotating accounts as a way around its quotas, and suspend them.
 
@@ -40,7 +40,7 @@ Without any accounts, `agy` runs directly on the host, like in upstream `pi-grav
 
 ### Commands
 
-- `/agy-accounts`: list accounts, the one used last, and how much of their weekly quotas is used
+- `/agy-accounts`: list accounts, the one that this conversation uses, and how much of their weekly quotas is used
 - `/agy-usage`: show how much of the 5-hour and weekly quotas of every account is used (0% is untouched, 100% is exhausted), without spending tokens
 
 ### Configuration
@@ -58,8 +58,9 @@ Telemetry is disabled on all `agy acp` subprocesses (`--disable-telemetry`).
 
 Accounts are chosen automatically:
 
-- Every prompt uses the account with the lowest weekly usage. The weekly reset of an account only starts counting down once it is used, so this starts the countdown of fresh accounts early.
-- Usage is compared in whole percent. Among equally used accounts, Pi stays in the current one to keep its `agy` session.
+- A new conversation starts in the account with the lowest weekly usage. The weekly reset of an account only starts counting down once it is used, so this starts the countdown of fresh accounts early. A `/fork` counts as a new conversation.
+- The conversation then stays in that account, also when you resume it later. This keeps its `agy` session and cached context, which another account cannot use.
+- Another account only takes over when the current one runs out of quota, or if you select a model that it does not offer. The conversation then stays in the new account.
 - Gemini and Claude/GPT quotas are tracked separately. What counts is the quota of the selected model.
 - The model list combines all accounts. Accounts that do not offer the selected model are skipped, so a model that only one account offers always uses that account.
 - An account counts as exhausted after a quota error, or when `agy usage` reports nothing left. It is skipped until its quota resets.
@@ -77,7 +78,7 @@ The default account of `agy-accounts.sh` only applies when you run that script y
 - Anything else has to be listed in the account's `shares` file (`agy-accounts.sh shares NAME`). For example, `ro ~/.cargo` or `ro ~/.nvm` makes a toolchain available.
 - `agy` reads Pi skills itself. To make them available, share the directory that contains them, usually with `ro ~/.pi/agent/skills`. Do not share `~/.pi/agent` as a whole, because it contains credentials.
 
-Any account can be chosen for a prompt, so give all of them the same `shares`. Restart Pi after changing them. Pi's own tools and extensions run outside the sandbox.
+Any account can be chosen for a conversation, so give all of them the same `shares`. Restart Pi after changing them. Pi's own tools and extensions run outside the sandbox.
 
 ---
 
@@ -113,8 +114,8 @@ Pi is the source of truth for the conversation, so you can switch models freely 
 
 - **Internal `agy` tools bypass Pi's `tool_call` hooks:** Pi extensions cannot intercept file reads, file edits, or shell commands run inside `agy`. Bridged Pi extension tools _do_ run through Pi's full tool lifecycle.
 - **`agy` keeps its own system prompt and built-in skills:** Pi does not send its general system prompt. Besides the skill list, the only parts it shares are the active `codemode` and MCP server tool listings.
-- **Changing accounts costs some context:** the next account starts a fresh `agy` session from the Pi branch, without the previous session's cache. Accounts with similar usage take turns as their usage grows.
-- **Usage checks can delay a prompt:** with several accounts, Pi waits for `agy usage` if the known usage is out of date.
+- **Changing accounts costs some context:** the next account starts a fresh `agy` session from the Pi branch, without the previous session's cache. This is why a conversation stays in its account while it can, even if another one is less used.
+- **Usage checks can delay a prompt:** with several accounts, Pi waits for `agy usage` when it has to choose one and the known usage is out of date. This mostly affects the first prompt of a conversation.
 - **One active `agy` turn per Pi process:** the processes of several accounts stay alive side by side, but concurrent `agy` streams in the same Pi process are not supported.
 - **24-hour model catalog cache:** `agy` does not report context windows or pricing, so discovered models are paired with Pi's model catalog (falling back to defaults for unknown models) and cached for 24 hours in `~/.pi/agent/models-store.json`. Remove the `"agy"` entry from that file to force an immediate refresh, for example after adding an account.
 

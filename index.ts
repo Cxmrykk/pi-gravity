@@ -1,7 +1,8 @@
 /**
  * pi-gravity — bridges Google Antigravity CLI (`agy acp`) into Pi as a model provider.
- * This fork runs one `agy` per account, each in its own bubblewrap sandbox. Every prompt goes
- * to the least used account, and another one takes over if it runs out of quota (see accounts.ts).
+ * This fork runs one `agy` per account, each in its own bubblewrap sandbox. A new conversation
+ * starts in the least used account and stays there, and another one takes over if it runs out of
+ * quota (see accounts.ts).
  * `--dangerously-skip-permissions` disables permission prompts for agy's internal tools.
  * These bypass Pi's `tool_call` hooks. Pi extension tools run in Pi's native tool loop via a local MCP bridge.
  * When supported, agy receives Pi's active skill catalog and reads SKILL.md files with its native file reader.
@@ -759,7 +760,7 @@ export default function (pi: ExtensionAPI) {
     else process.stderr.write(`[pi-gravity] ${message}\n`);
   };
 
-  // Saves the next prompt from waiting for it.
+  // Saves prompts that have to choose an account from waiting for it.
   const refreshUsageInBackground = () => {
     if (activeCtx?.hasUI && !shuttingDown) void pool.refreshStale();
   };
@@ -835,6 +836,19 @@ export default function (pi: ExtensionAPI) {
     ) as AccountSyncState | undefined;
   };
 
+  // A resumed conversation stays in the account it used last, even if its agy session cannot be
+  // continued. A fork has copies of the entries, but another session ID, so it counts as new.
+  const restoreAccount = (ctx: ExtensionContext) => {
+    const piSessionId = ctx.sessionManager.getSessionId();
+    for (const entry of ctx.sessionManager.getEntries()) {
+      if (entry.type !== "custom" || entry.customType !== SYNC_ENTRY_TYPE)
+        continue;
+      const data = entry.data as Partial<AccountSyncState> | undefined;
+      if (data?.account && data.piSessionId === piSessionId)
+        pool.setCurrent(data.account);
+    }
+  };
+
   pi.registerEntryRenderer<AgyActionsEntryData>(
     ACTIONS_ENTRY_TYPE,
     (entry, options, theme) =>
@@ -879,10 +893,11 @@ export default function (pi: ExtensionAPI) {
       activeCtx = ctx;
       await pool.refreshStale();
       const message = [
-        "agy accounts (* = used last)",
+        "agy accounts (* = used by this conversation)",
         pool.describe(),
         "",
-        "Every prompt uses the account with the lowest weekly usage that offers the model.",
+        "A new conversation uses the account with the lowest weekly usage that offers the model,",
+        "and stays there until its quota runs out.",
         "To add one, run this in a terminal from a project directory:",
         `  bash ${accountsScript()} add <name>`,
         `  bash ${accountsScript()} run -a <name>`,
@@ -908,8 +923,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_e, ctx) => {
     reconstruct(ctx);
-    // Among equally used accounts, prefer the one that holds the resumed agy session.
-    if (syncState?.account) pool.setCurrent(syncState.account);
+    restoreAccount(ctx);
     if (process.env.PI_OFFLINE === undefined) refreshUsageInBackground();
   });
   pi.on("session_tree", async (_e, ctx) => reconstruct(ctx));
@@ -1919,8 +1933,8 @@ export default function (pi: ExtensionAPI) {
       try {
         if (options?.signal?.aborted) throw new Error("Request was aborted");
 
-        // Compare current usage, unless there is nothing to choose from.
-        if (pool.list().length > 1) {
+        // Usage only matters if this conversation needs an account and there are several.
+        if (!pool.current(model.id) && pool.list().length > 1) {
           await waitForSetup(options?.signal, () => pool.refreshStale());
           if (shuttingDown) throw new Error("Pi is shutting down");
         }
@@ -2063,7 +2077,7 @@ export default function (pi: ExtensionAPI) {
         }
         if (isSummaryCall && connection && sessionId)
           closeSession(connection, sessionId);
-        // The next prompt has to see what this one used.
+        // Find out before the next prompt if this one used up the quota.
         if (connection?.account) {
           pool.expireUsage(connection.account.name);
           refreshUsageInBackground();
