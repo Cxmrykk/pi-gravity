@@ -1,7 +1,7 @@
 /**
  * pi-gravity — bridges Google Antigravity CLI (`agy acp`) into Pi as a model provider.
- * This fork runs one `agy` per account, each in its own bubblewrap sandbox, and moves to
- * the next account when the current one runs out of quota (see accounts.ts).
+ * This fork runs one `agy` per account, each in its own bubblewrap sandbox. Every prompt goes
+ * to the least used account, and another one takes over if it runs out of quota (see accounts.ts).
  * `--dangerously-skip-permissions` disables permission prompts for agy's internal tools.
  * These bypass Pi's `tool_call` hooks. Pi extension tools run in Pi's native tool loop via a local MCP bridge.
  * When supported, agy receives Pi's active skill catalog and reads SKILL.md files with its native file reader.
@@ -39,6 +39,7 @@ import {
   agyCommand,
   fetchAgyUsage,
   scratchDir,
+  usedPercent,
 } from "./accounts.ts";
 import { AcpClient, waitForSetup } from "./acp-client.ts";
 import {
@@ -611,11 +612,11 @@ export function formatAgyUsage(payload: any, nowMs = Date.now()): string {
         lines.push(`    ${label}  unavailable${reset}`);
         continue;
       }
-      const frac = Math.max(0, Math.min(1, rawFrac ?? 0));
-      const pct = Math.round(frac * 100);
-      const bar = formatUsageBar(frac);
+      // agy reports what is left, but this shows what is used.
+      const pct = usedPercent(rawFrac ?? 0);
+      const bar = formatUsageBar(pct / 100);
       const pctText = `${pct}%`.padStart(4);
-      lines.push(`    ${label}  ${bar} ${pctText}${reset}`);
+      lines.push(`    ${label}  ${bar} ${pctText} used${reset}`);
     }
   }
   return lines.join("\n");
@@ -711,10 +712,10 @@ function describeInterruptedTurn(turn: ActiveTurn): string | undefined {
 }
 
 export default function (pi: ExtensionAPI) {
-  const pool = new AccountPool();
+  const background = new AbortController();
+  const pool = new AccountPool(background.signal);
   const connections = new Map<string, Connection>();
   const activeRefreshClients = new Set<AcpClient>();
-  const background = new AbortController();
   let shuttingDown = false;
   let syncState: AccountSyncState | undefined;
   let activeCtx: ExtensionContext | undefined;
@@ -728,7 +729,7 @@ export default function (pi: ExtensionAPI) {
   // The sandbox only contains the real path of the project, not symlinks to it.
   const workingDir = (): string => {
     const cwd = activeCtx?.cwd ?? process.cwd();
-    if (!pool.current()) return cwd;
+    if (pool.list().length === 0) return cwd;
     try {
       return realpathSync(cwd);
     } catch {
@@ -758,9 +759,9 @@ export default function (pi: ExtensionAPI) {
     else process.stderr.write(`[pi-gravity] ${message}\n`);
   };
 
-  const refreshUsageInBackground = (account: AgyAccount) => {
-    if (!activeCtx?.hasUI || !pool.usageIsStale(account.name)) return;
-    void pool.refreshUsage(account, background.signal).catch(() => {});
+  // Saves the next prompt from waiting for it.
+  const refreshUsageInBackground = () => {
+    if (activeCtx?.hasUI && !shuttingDown) void pool.refreshStale();
   };
 
   const clearWidget = () => {
@@ -873,34 +874,20 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand("agy-accounts", {
-    description: "List agy accounts, or switch to another one (use <name>)",
-    handler: async (args, ctx) => {
+    description: "List agy accounts and how much of their quota is used",
+    handler: async (_args, ctx) => {
       activeCtx = ctx;
-      const [sub, name = ""] = (args ?? "").trim().split(/\s+/);
-      let message: string;
-      let level: "info" | "error" = "info";
-      if (sub === "use") {
-        const account = pool.list().find((a) => a.name === name);
-        if (account) {
-          pool.unblock(name);
-          pool.setCurrent(name);
-          message = `The next prompt will use agy account "${name}".`;
-        } else {
-          message = `No such agy account: ${name || "(none)"}\n${pool.describe()}`;
-          level = "error";
-        }
-      } else {
-        message = [
-          "agy accounts",
-          pool.describe(),
-          "",
-          "/agy-accounts use <name> switches account in this Pi process.",
-          "To add one, run this in a terminal from a project directory:",
-          `  bash ${accountsScript()} add <name>`,
-          `  bash ${accountsScript()} run -a <name>`,
-        ].join("\n");
-      }
-      if (ctx.hasUI) ctx.ui.notify(message, level);
+      await pool.refreshStale();
+      const message = [
+        "agy accounts (* = used last)",
+        pool.describe(),
+        "",
+        "Every prompt uses the account with the lowest weekly usage that offers the model.",
+        "To add one, run this in a terminal from a project directory:",
+        `  bash ${accountsScript()} add <name>`,
+        `  bash ${accountsScript()} run -a <name>`,
+      ].join("\n");
+      if (ctx.hasUI) ctx.ui.notify(message, "info");
       else process.stderr.write(`${message}\n`);
     },
   });
@@ -921,11 +908,9 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_e, ctx) => {
     reconstruct(ctx);
-    // Continue a resumed conversation in the account that holds its agy session.
-    if (syncState?.account && !process.env.PI_GRAVITY_ACCOUNT)
-      pool.setCurrent(syncState.account);
-    if (process.env.PI_OFFLINE === undefined)
-      for (const account of pool.list()) refreshUsageInBackground(account);
+    // Among equally used accounts, prefer the one that holds the resumed agy session.
+    if (syncState?.account) pool.setCurrent(syncState.account);
+    if (process.env.PI_OFFLINE === undefined) refreshUsageInBackground();
   });
   pi.on("session_tree", async (_e, ctx) => reconstruct(ctx));
   pi.on("session_before_compact", async (event) => {
@@ -1859,6 +1844,12 @@ export default function (pi: ExtensionAPI) {
         // Persist a WAL marker before mutating an existing ACP session so abort/crash+restart never reuses it.
         if (session.resumed)
           pi.appendEntry(SYNC_ENTRY_TYPE, { sessionId, pending: true });
+        // The session of the previous account is not continued once this one takes over.
+        if (syncState && syncState.account !== account?.name) {
+          const previous = connections.get(syncState.account ?? "");
+          if (previous?.sessionConfigs.has(syncState.sessionId))
+            closeSession(previous, syncState.sessionId);
+        }
         syncState = undefined;
       }
       const res: any = await c.request("session/prompt", payload);
@@ -1889,9 +1880,11 @@ export default function (pi: ExtensionAPI) {
         !(await pool.noteFailure(account, model.id, message, signal))
       )
         throw err;
+      // The usage of the other accounts may have changed during a long turn.
+      await waitForSetup(signal, () => pool.refreshStale());
       // While Pi runs a tool there is no reply to continue. Pi's next request, which
       // carries the tool result, starts over in an account that has quota.
-      if (signal?.aborted || (turn && !turn.stream)) throw err;
+      if (shuttingDown || signal?.aborted || (turn && !turn.stream)) throw err;
 
       tried.add(account.name);
       const next = pool.pick(model.id, tried);
@@ -1926,6 +1919,11 @@ export default function (pi: ExtensionAPI) {
       try {
         if (options?.signal?.aborted) throw new Error("Request was aborted");
 
+        // Compare current usage, unless there is nothing to choose from.
+        if (pool.list().length > 1) {
+          await waitForSetup(options?.signal, () => pool.refreshStale());
+          if (shuttingDown) throw new Error("Pi is shutting down");
+        }
         let account = pool.choose(model.id);
         let reason = "";
         let result: Awaited<ReturnType<typeof promptAccount>> | undefined;
@@ -2025,8 +2023,6 @@ export default function (pi: ExtensionAPI) {
           message: finalOutput,
         });
         finalStream.end();
-        // Notice an exhausted quota before the next turn runs into it.
-        if (result.account) refreshUsageInBackground(result.account);
       } catch (err: any) {
         const { connection, sessionId, turn } = run;
         if (err?.code === ACP_NOT_FOUND_CODE && connection && sessionId) {
@@ -2067,6 +2063,11 @@ export default function (pi: ExtensionAPI) {
         }
         if (isSummaryCall && connection && sessionId)
           closeSession(connection, sessionId);
+        // The next prompt has to see what this one used.
+        if (connection?.account) {
+          pool.expireUsage(connection.account.name);
+          refreshUsageInBackground();
+        }
       }
     })();
 

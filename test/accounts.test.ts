@@ -3,14 +3,16 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
-import { AccountPool, exhaustedQuotas, parseResetDelay } from "../accounts.ts";
-import extension from "../index.ts";
+import { AccountPool, exhaustedQuotas, parseResetDelay, quotaUsage, usedPercent } from "../accounts.ts";
+import extension, { formatAgyUsage } from "../index.ts";
 
 const RESET = "2099-01-01T00:00:00Z";
 
 // Stands in for `agy acp`: alpha runs out of quota halfway through its reply, beta echoes its prompt
 const MOCK_AGY = `
+import { writeFileSync } from "node:fs";
 const name = process.argv[2];
+const quotaFile = process.argv[3];
 let buf = "";
 let sessions = 0;
 const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\\n");
@@ -33,6 +35,7 @@ process.stdin.on("data", (d) => {
 				sessionUpdate: "tool_call", toolCallId: "t1", name: "edit_file", kind: "edit",
 				status: "completed", rawInput: { Path: "edited.txt" },
 			});
+			writeFileSync(quotaFile, "0");
 			send({ id: m.id, error: { code: -32000, message: "RESOURCE_EXHAUSTED" } });
 		} else if (m.method === "session/prompt") {
 			say("beta:" + m.params.sessionId + ":" + m.params.prompt.map((p) => p.text).join("|"));
@@ -55,12 +58,20 @@ test("parses quota information", () => {
 		{ name: "Gemini Models", buckets: [{ window: "weekly", reset_time: RESET }] },
 		{ name: "Claude and GPT models", buckets: [{ window: "5h", remaining_fraction: 0.4 }] },
 	];
-	assert.deepEqual(exhaustedQuotas({ command: { data: { groups } } }), [
-		{ pool: "gemini", until: Date.parse(RESET) },
-	]);
+	const payload = { command: { data: { groups } } };
+	assert.deepEqual(exhaustedQuotas(payload), [{ pool: "gemini", until: Date.parse(RESET) }]);
+	assert.deepEqual(quotaUsage(payload), { gemini: 100, other: 60 });
 });
 
-test("continues a turn in the next account when quota runs out", async () => {
+test("reports how much quota is used", () => {
+	assert.deepEqual([1, 0.999, 0.4, 0.001, 0].map(usedPercent), [0, 1, 60, 99, 100]);
+	const buckets = [{ window: "5h", remaining_fraction: 1 }, { window: "weekly" }];
+	const report = formatAgyUsage({ command: { data: { groups: [{ name: "Gemini Models", buckets }] } } });
+	assert.match(report, /5-hour {2}░{20} {3}0% used/);
+	assert.match(report, /Weekly {2}█{20} 100% used/);
+});
+
+test("uses the least used account and continues in the next one when quota runs out", async () => {
 	const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-gravity-test-")));
 	const saved = { ...process.env };
 	const handlers = new Map<string, (event: unknown, ctx: any) => Promise<void>>();
@@ -73,6 +84,9 @@ test("continues a turn in the next account when quota runs out", async () => {
 		for (const name of ["alpha", "beta"]) {
 			fs.mkdirSync(path.join(data, "accounts", name, "home"), { recursive: true });
 		}
+		const setQuotaLeft = (name: string, fraction: number) =>
+			fs.writeFileSync(path.join(data, "accounts", name, "quota"), String(fraction));
+		// The script's default account must not matter
 		fs.writeFileSync(path.join(data, "default"), "alpha\n");
 		const mock = path.join(dir, "mock-agy.mjs");
 		fs.writeFileSync(mock, MOCK_AGY);
@@ -81,28 +95,47 @@ test("continues a turn in the next account when quota runs out", async () => {
 		fs.writeFileSync(
 			script,
 			`name=$3
+quota='${data}'/accounts/$name/quota
 case "$4" in
 	(usage)
-		if [ "$name" = alpha ]; then left=0; else left=1; fi
+		left=$(cat "$quota")
 		echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":'$left',"reset_time":"${RESET}"}]}]}}}'
 		;;
-	(acp) exec '${process.execPath}' '${mock}' "$name" ;;
+	(acp) exec '${process.execPath}' '${mock}' "$name" "$quota" ;;
 esac
 `,
 		);
 		process.env.AGY_ACCOUNTS_DIR = data;
 		process.env.PI_GRAVITY_ACCOUNTS_SCRIPT = script;
 		delete process.env.PI_GRAVITY_ACCOUNTS;
-		delete process.env.PI_GRAVITY_ACCOUNT;
 
+		setQuotaLeft("alpha", 0.7);
+		setQuotaLeft("beta", 0.8);
 		const pool = new AccountPool();
-		assert.equal(pool.current()?.name, "alpha", "starts with the script's default account");
+		pool.setCurrent("alpha");
+		await pool.refreshStale();
+		assert.equal(pool.choose("gemini-4-neon")?.name, "beta", "prefers the least used account");
+		setQuotaLeft("alpha", 0.8);
+		pool.expireUsage("alpha");
+		await pool.refreshStale();
+		assert.equal(pool.choose("gemini-4-neon")?.name, "alpha", "stays in the current account on a tie");
+		setQuotaLeft("alpha", 1);
+		pool.expireUsage("alpha");
+		await pool.refreshStale();
+		pool.setModels("alpha", ["gemini-4-neon"]);
+		pool.setModels("beta", ["gemini-4-neon", "gemini-only-in-beta"]);
+		assert.equal(
+			pool.choose("gemini-only-in-beta")?.name,
+			"beta",
+			"uses the account that offers the model, even if another one is less used",
+		);
 		assert.equal(
 			await pool.noteFailure({ name: "alpha" }, "gemini-4-neon", "Suspended: Terms of Service violation"),
 			false,
 			"a policy refusal does not lead to another account",
 		);
 
+		setQuotaLeft("beta", 0.5);
 		extension({
 			on: (event: string, handler: any) => handlers.set(event, handler),
 			registerCommand: () => {},

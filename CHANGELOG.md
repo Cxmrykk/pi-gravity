@@ -1,3 +1,11 @@
+## Unreleased
+
+- Every prompt uses the account with the lowest weekly usage that offers the selected model. Previously Pi stayed in one account until its quota ran out. Using fresh accounts early also starts the countdown to their weekly reset.
+- `/agy-usage` shows how much quota is used instead of how much is left: 0% is untouched and 100% is exhausted.
+- `/agy-accounts` shows the weekly usage of every account.
+- Removed `/agy-accounts use` and `PI_GRAVITY_ACCOUNT`, because accounts are chosen automatically. The default account of `agy-accounts.sh` no longer affects Pi.
+- The `agy` session of the previous account is closed when another account takes over the conversation.
+
 ## 0.4.0 — 2026-12-31
 
 First version of the `pi-gravity-bwrap` fork, based on `pi-gravity` 0.3.3.

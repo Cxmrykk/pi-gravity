@@ -1,18 +1,20 @@
 /**
  * Accounts created with `agy-accounts.sh`: where they are, how to run `agy` in one,
- * and which of them have quota left. Without accounts, `agy` runs directly on the host.
+ * and which of them has the most quota left. Without accounts, `agy` runs directly on the host.
  */
 import { execFile } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveAgyBinary } from "./acp-client.ts";
+import { resolveAgyBinary, waitForSetup } from "./acp-client.ts";
 
 const COMMAND_TIMEOUT_MS = 15_000;
 /** Used when an account is out of quota, but it is not known until when. */
 const DEFAULT_COOLDOWN_MS = 10 * 60_000;
 const USAGE_STALE_MS = 2 * 60_000;
+/** Accounts whose usage cannot be checked come after all others. */
+const UNKNOWN_USAGE = 101;
 
 export interface AgyAccount {
 	name: string;
@@ -27,7 +29,11 @@ export interface AgyCommand {
 /** Antigravity meters Gemini separately from Claude and GPT models. */
 export type QuotaPool = "gemini" | "other";
 
+/** Percentage used of each quota. */
+export type QuotaUsage = Partial<Record<QuotaPool, number>>;
+
 const POOL_LABELS: Record<QuotaPool, string> = { gemini: "Gemini", other: "Claude/GPT" };
+const QUOTA_POOLS = Object.keys(POOL_LABELS) as QuotaPool[];
 
 /** Same lookup as `agy-accounts.sh`, so existing accounts are found. */
 export function accountsDir(): string {
@@ -57,14 +63,6 @@ function readAccounts(): AgyAccount[] {
 		.filter((name) => /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && fs.existsSync(path.join(root, name, "home")))
 		.sort()
 		.map((name) => ({ name }));
-}
-
-function readDefaultAccount(): string | undefined {
-	try {
-		return fs.readFileSync(path.join(accountsDir(), "default"), "utf8").trim() || undefined;
-	} catch {
-		return undefined;
-	}
 }
 
 /** The command that runs `agy` in an account's sandbox, or on the host without one. */
@@ -137,26 +135,63 @@ export function quotaPoolOf(modelId: string): QuotaPool {
 	return /^gemini/i.test(modelId) ? "gemini" : "other";
 }
 
-/** Quotas that `agy usage --json` reports as used up, and when they reset. */
-export function exhaustedQuotas(payload: any, now = Date.now()): { pool: QuotaPool; until: number }[] {
+/**
+ * Convert agy's remaining fraction to a used percentage. 0 and 100 are exact: a quota
+ * that was barely touched is 1% used, and one that is almost gone is 99% used.
+ */
+export function usedPercent(remainingFraction: number): number {
+	if (remainingFraction >= 1) return 0;
+	if (remainingFraction <= 0) return 100;
+	return Math.min(99, Math.max(1, Math.round((1 - remainingFraction) * 100)));
+}
+
+interface QuotaBucket {
+	pool: QuotaPool;
+	weekly: boolean;
+	remaining: number;
+	resetAt: number;
+}
+
+function quotaBuckets(payload: any): QuotaBucket[] {
 	const groups = payload?.command?.data?.groups;
 	if (!Array.isArray(groups)) return [];
-	const exhausted: { pool: QuotaPool; until: number }[] = [];
+	const buckets: QuotaBucket[] = [];
 	for (const group of groups) {
 		if (!Array.isArray(group?.buckets)) continue;
 		for (const bucket of group.buckets) {
 			if (!bucket || typeof bucket !== "object") continue;
 			// Go's omitempty leaves out 0.0
-			const fraction = bucket.remaining_fraction ?? 0;
-			if (typeof fraction !== "number" || !(fraction <= 0)) continue;
-			const resetAt = Date.parse(String(bucket.reset_time ?? ""));
-			exhausted.push({
+			const remaining = bucket.remaining_fraction ?? 0;
+			if (typeof remaining !== "number") continue;
+			buckets.push({
 				pool: /gemini/i.test(String(group.name ?? "")) ? "gemini" : "other",
-				until: resetAt > now ? resetAt : now + DEFAULT_COOLDOWN_MS,
+				weekly: String(bucket.window ?? "").toLowerCase() === "weekly",
+				remaining,
+				resetAt: Date.parse(String(bucket.reset_time ?? "")),
 			});
 		}
 	}
-	return exhausted;
+	return buckets;
+}
+
+/** Quotas that `agy usage --json` reports as used up, and when they reset. */
+export function exhaustedQuotas(payload: any, now = Date.now()): { pool: QuotaPool; until: number }[] {
+	return quotaBuckets(payload)
+		.filter(({ remaining }) => remaining <= 0)
+		.map(({ pool, resetAt }) => ({ pool, until: resetAt > now ? resetAt : now + DEFAULT_COOLDOWN_MS }));
+}
+
+/** How much of each weekly quota is used, or of the fullest other one if there is no weekly quota. */
+export function quotaUsage(payload: any): QuotaUsage {
+	const buckets = quotaBuckets(payload);
+	const usage: QuotaUsage = {};
+	for (const pool of QUOTA_POOLS) {
+		const all = buckets.filter((bucket) => bucket.pool === pool);
+		const weekly = all.filter((bucket) => bucket.weekly);
+		const relevant = weekly.length > 0 ? weekly : all;
+		if (relevant.length > 0) usage[pool] = Math.max(...relevant.map(({ remaining }) => usedPercent(remaining)));
+	}
+	return usage;
 }
 
 const QUOTA_ERROR =
@@ -179,27 +214,26 @@ export function parseResetDelay(message: string): number | undefined {
 
 export class AccountPool {
 	private selected: string | undefined;
+	private readonly signal: AbortSignal | undefined;
 	private readonly blockedUntil = new Map<string, number>();
+	private readonly usage = new Map<string, QuotaUsage>();
 	private readonly usageCheckedAt = new Map<string, number>();
+	private readonly usageChecks = new Map<string, Promise<any>>();
 	private readonly models = new Map<string, Set<string>>();
+
+	/** The signal stops usage checks that are still running. */
+	constructor(signal?: AbortSignal) {
+		this.signal = signal;
+	}
 
 	/** Read from disk every time, so accounts added while Pi is running show up. */
 	list(): AgyAccount[] {
 		return accountsEnabled() ? readAccounts() : [];
 	}
 
-	/** The account in use, or undefined when `agy` runs directly on the host. */
-	current(): AgyAccount | undefined {
-		return this.ordered()[0];
-	}
-
+	/** Remember the account in use, which is preferred among equally used ones. */
 	setCurrent(name: string): void {
 		this.selected = name;
-	}
-
-	/** Forget that an account ran out of quota. */
-	unblock(name: string): void {
-		for (const pool of Object.keys(POOL_LABELS)) this.blockedUntil.delete(`${name}/${pool}`);
 	}
 
 	isBlocked(name: string, pool: QuotaPool): boolean {
@@ -215,7 +249,7 @@ export class AccountPool {
 		return this.models.get(name)?.has(modelId) ?? true;
 	}
 
-	/** The next account with quota left that has not been tried yet. */
+	/** The least used account with quota left that has not been tried yet. */
 	pick(modelId: string, tried: ReadonlySet<string> = new Set()): AgyAccount | undefined {
 		const pool = quotaPoolOf(modelId);
 		return this.candidates(modelId).find(({ name }) => !tried.has(name) && !this.isBlocked(name, pool));
@@ -233,7 +267,7 @@ export class AccountPool {
 	async noteFailure(account: AgyAccount, modelId: string, message: string, signal?: AbortSignal): Promise<boolean> {
 		if (signal?.aborted || POLICY_ERROR.test(message)) return false;
 		try {
-			await this.refreshUsage(account, signal);
+			await waitForSetup(signal, () => this.refreshUsage(account));
 		} catch {
 			// Go by the message alone.
 		}
@@ -244,16 +278,31 @@ export class AccountPool {
 		return true;
 	}
 
-	usageIsStale(name: string): boolean {
-		return Date.now() - (this.usageCheckedAt.get(name) ?? 0) > USAGE_STALE_MS;
+	/** Have the usage of an account checked again, because it was just used. */
+	expireUsage(name: string): void {
+		this.usageCheckedAt.delete(name);
 	}
 
-	/** Fetch an account's usage and note which quotas are used up. */
-	async refreshUsage(account: AgyAccount, signal?: AbortSignal): Promise<any> {
-		this.usageCheckedAt.set(account.name, Date.now());
-		const payload = await fetchAgyUsage(account, scratchDir(), signal);
-		for (const { pool, until } of exhaustedQuotas(payload)) this.block(account.name, pool, until);
-		return payload;
+	/** Update all usage that was not checked recently. Never rejects. */
+	async refreshStale(): Promise<void> {
+		const stale = this.list().filter(
+			({ name }) => Date.now() - (this.usageCheckedAt.get(name) ?? 0) > USAGE_STALE_MS,
+		);
+		await Promise.allSettled(stale.map((account) => this.refreshUsage(account)));
+	}
+
+	/** Fetch an account's usage, or wait for a check that is already running. */
+	refreshUsage(account: AgyAccount): Promise<any> {
+		const { name } = account;
+		let check = this.usageChecks.get(name);
+		if (!check) {
+			check = this.checkUsage(account).finally(() => {
+				this.usageChecks.delete(name);
+				this.usageCheckedAt.set(name, Date.now());
+			});
+			this.usageChecks.set(name, check);
+		}
+		return check;
 	}
 
 	describe(): string {
@@ -261,18 +310,33 @@ export class AccountPool {
 		if (accounts.length === 0) {
 			return `No agy accounts in use (looked in ${accountsDir()}); running agy on the host.`;
 		}
-		const current = this.current()?.name;
 		return accounts
 			.map(({ name }) => {
-				const exhausted = (Object.keys(POOL_LABELS) as QuotaPool[])
-					.filter((pool) => this.isBlocked(name, pool))
-					.map((pool) => {
+				const quotas: string[] = [];
+				for (const pool of QUOTA_POOLS) {
+					const used = this.usage.get(name)?.[pool];
+					if (this.isBlocked(name, pool)) {
 						const until = new Date(this.blockedUntil.get(`${name}/${pool}`) ?? 0);
-						return `${POOL_LABELS[pool]} exhausted until ${until.toLocaleString()}`;
-					});
-				return `${name === current ? "*" : " "} ${name}: ${exhausted.join(", ") || "available"}`;
+						quotas.push(`${POOL_LABELS[pool]} exhausted until ${until.toLocaleString()}`);
+					} else if (used !== undefined) {
+						quotas.push(`${POOL_LABELS[pool]} ${used}% used`);
+					}
+				}
+				return `${name === this.selected ? "*" : " "} ${name}: ${quotas.join(", ") || "usage unknown"}`;
 			})
 			.join("\n");
+	}
+
+	private async checkUsage(account: AgyAccount): Promise<any> {
+		try {
+			const payload = await fetchAgyUsage(account, scratchDir(), this.signal);
+			this.usage.set(account.name, quotaUsage(payload));
+			for (const { pool, until } of exhaustedQuotas(payload)) this.block(account.name, pool, until);
+			return payload;
+		} catch (err) {
+			this.usage.delete(account.name);
+			throw err;
+		}
 	}
 
 	private block(name: string, pool: QuotaPool, until: number): void {
@@ -280,20 +344,16 @@ export class AccountPool {
 		this.blockedUntil.set(key, Math.max(this.blockedUntil.get(key) ?? 0, until));
 	}
 
-	/** All accounts in rotation order, starting with the one in use. */
-	private ordered(): AgyAccount[] {
-		const accounts = this.list();
-		for (const name of [this.selected, process.env.PI_GRAVITY_ACCOUNT, readDefaultAccount()]) {
-			const index = accounts.findIndex((account) => account.name === name);
-			if (index >= 0) return [...accounts.slice(index), ...accounts.slice(0, index)];
-		}
-		return accounts;
-	}
-
-	/** Accounts that offer the model, or all of them if none is known to. */
+	/** Accounts that offer the model, or all of them if none is known to; least used first. */
 	private candidates(modelId: string): AgyAccount[] {
-		const accounts = this.ordered();
+		const accounts = this.list();
 		const offering = accounts.filter(({ name }) => this.offers(name, modelId));
-		return offering.length > 0 ? offering : accounts;
+		const pool = quotaPoolOf(modelId);
+		const used = (name: string) => this.usage.get(name)?.[pool] ?? UNKNOWN_USAGE;
+		// Staying in the same account on a tie keeps its agy session.
+		const inUse = (name: string) => Number(name === this.selected);
+		return (offering.length > 0 ? offering : accounts).sort(
+			(a, b) => used(a.name) - used(b.name) || inUse(b.name) - inUse(a.name),
+		);
 	}
 }
