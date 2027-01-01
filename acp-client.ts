@@ -6,12 +6,31 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-type Pending = { resolve: (v: any) => void; reject: (e: Error) => void; method: string };
+type Pending = {
+	resolve: (v: any) => void;
+	reject: (e: Error) => void;
+	method: string;
+	/** Only set for prompts, together with the end of the reply so far. */
+	sessionId?: string;
+	replyTail: string;
+};
 
 export type NotificationHandler = (method: string, params: any) => void;
 export type RequestHandler = (method: string, params: any) => Promise<any>;
 
 const SIGKILL_DELAY_MS = 2_000;
+const REPLY_TAIL_CHARS = 1_000;
+
+/** Has to end the reply and say when the quota resets, so that replies about quotas do not match. */
+const QUOTA_NOTICE = /(?:^|\n|⚠\uFE0F?)[ \t]*((?:\w+ )?quota reached\b[^]{0,300}?\bresets? in [\d.dhms ]+)\s*$/i;
+
+/**
+ * Find the notice that agy adds to a reply when quota runs out, such as "⚠ Individual quota
+ * reached. Please upgrade your subscription to increase your limits. Resets in 137h30m13s."
+ */
+export function findQuotaNotice(reply: string): string | undefined {
+	return QUOTA_NOTICE.exec(reply)?.[1]?.trim();
+}
 
 export const PACKAGE_VERSION: string = (() => {
 	const parsed = JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8"));
@@ -119,8 +138,9 @@ export class AcpClient {
 	request<T = any>(method: string, params: any, signal?: AbortSignal): Promise<T> {
 		if (!this.proc || this.closed) return Promise.reject(new Error("agy acp is not running"));
 		const id = this.nextId++;
+		const sessionId = method === "session/prompt" ? params?.sessionId : undefined;
 		const send = () => new Promise<T>((resolve, reject) => {
-			this.pending.set(id, { resolve, reject, method });
+			this.pending.set(id, { resolve, reject, method, sessionId, replyTail: "" });
 			this.write({ jsonrpc: "2.0", id, method, params });
 		});
 		if (!signal) return send();
@@ -174,6 +194,16 @@ export class AcpClient {
 		}
 	}
 
+	/** Remember how the reply to a running prompt ends, to recognize a quota notice. */
+	private trackReply(params: any): void {
+		const update = params?.update;
+		if (update?.sessionUpdate !== "agent_message_chunk" || update.content?.type !== "text") return;
+		for (const p of this.pending.values()) {
+			if (p.sessionId === undefined || p.sessionId !== params.sessionId) continue;
+			p.replyTail = (p.replyTail + String(update.content.text ?? "")).slice(-REPLY_TAIL_CHARS);
+		}
+	}
+
 	private dispatch(msg: any): void {
 		if (msg.id !== undefined && msg.method === undefined) {
 			const p = this.pending.get(msg.id);
@@ -183,7 +213,12 @@ export class AcpClient {
 				const err = new Error(`${p.method}: ${msg.error.message ?? "error"} (${msg.error.code})`);
 				(err as any).code = msg.error.code;
 				p.reject(err);
-			} else p.resolve(msg.result);
+				return;
+			}
+			// agy can also report exhausted quota as the end of a reply that looks successful.
+			const notice = findQuotaNotice(p.replyTail);
+			if (notice) p.reject(new Error(notice));
+			else p.resolve(msg.result);
 			return;
 		}
 		if (msg.id !== undefined && msg.method) {
@@ -199,6 +234,7 @@ export class AcpClient {
 			return;
 		}
 		if (msg.method) {
+			if (msg.method === "session/update") this.trackReply(msg.params);
 			this.onNotification(msg.method, msg.params);
 		}
 	}

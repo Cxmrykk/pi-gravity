@@ -1,5 +1,6 @@
 ## Unreleased
 
+- Another account also takes over when `agy` reports exhausted quota as the end of a normal reply ("Individual quota reached. […] Resets in 137h30m13s.") instead of as an error. Previously the turn just ended there. If no other account can take over, the turn now fails with that message.
 - New conversations start in the account with the lowest weekly usage that offers the selected model. They stay in that account, also when they are resumed, so that the `agy` session and its cached context can be reused. Another account only takes over when quota runs out, or when you select a model that the current account does not offer. Using fresh accounts early also starts the countdown to their weekly reset.
 - `/agy-usage` shows how much quota is used instead of how much is left: 0% is untouched and 100% is exhausted.
 - `/agy-accounts` shows the weekly usage of every account.
